@@ -66,10 +66,10 @@ flowchart TD
 
     subgraph S2["2. Ingestion & Quality Guard (Python)"]
         direction TB
-        BC["Baseline & Schema Contract<br/>(contract.py, validate_source.py)"]
-        INIT["Bootstrap DDL & Checkpoint<br/>(init_schema.py, state_manager.py)"]
-        EX["Chunked Streamer & Loader<br/>(extract.py, load.py)"]
-        EVO["Schema Evolution<br/>(evolution.py)"]
+        BC["Baseline & Schema Contract<br/>(schema_manager.py, validator.py)"]
+        INIT["Bootstrap DDL & Checkpoint<br/>(schema_manager.py, state_store.py)"]
+        EX["Chunked Streamer & Loader<br/>(extractor.py, loader.py)"]
+        EVO["Schema Evolution & Monitoring<br/>(schema_manager.py, quality_monitor.py)"]
         SS --> BC --> INIT --> EX --> EVO
     end
 
@@ -105,14 +105,12 @@ etl_ecommerce_data/
 ├── .gitignore                        # Loại trừ .venv, logs, target, dbt_packages, .env
 ├── requirements.txt                  # Danh sách thư viện Python cho ETL & test
 ├── docker-compose.yml                # Khởi chạy 5 service Airflow 3.1 (metadb, init, apiserver, scheduler, dag-processor)
-├── main.py                           # Entrypoint CLI (--preflight-source/-target, --init-schema, --table, --skip-validate, --validate-only)
+├── main.py                           # Entrypoint CLI duy nhất (--preflight-*, --init-schema, --table, --validate-only, --collect-errors, --quality-gate)
 │
 ├── airflow/
 │   ├── Dockerfile                    # Image Airflow 3.1 + ODBC Driver 18 + /opt/etl_venv
 │   └── dags/
-│       ├── .airflowignore            # Bỏ qua thư mục helper olist_tasks/ khi scan DAG
-│       ├── olist_medallion_elt.py    # Khung DAG chính nối 3 tầng Bronze -> Silver -> Gold
-│       └── olist_tasks/              # Các module tách theo tầng (config, callbacks, bronze/silver/gold_stage)
+│       └── olist_medallion_elt.py    # DAG chính gom gọn 3 tầng Bronze -> Silver -> Gold, callback & config
 │
 ├── docs/
 │   ├── olap_olist.drawio             # Sơ đồ Star Schema tầng Gold (OLAP)
@@ -120,31 +118,31 @@ etl_ecommerce_data/
 │
 ├── sql/
 │   ├── source/validate_source.sql    # Truy vấn kiểm đếm dòng & dải ngày baseline nguồn SQL Server
-│   └── raw/
-│       ├── raw_table.sql             # DDL khởi tạo 7 bảng Bronze, _etl_watermarks & _etl_run_history
+│   └── bronze/
+│       ├── bronze_ddl.sql            # DDL khởi tạo 7 bảng Bronze, _etl_watermarks & _etl_run_history
 │       └── validate_bronze.sql       # Truy vấn kiểm toán số dòng, PK null/duplicate & dải ngày Bronze
 │
 ├── src/
 │   ├── config/                       # settings.py (đọc .env, tạo SQLAlchemy URI) & extract_rules.yaml
-│   ├── core/                         # connection.py (source/target healthcheck), logger.py (UTC), alert.py (webhook)
-│   ├── ingestion/                    # extract.py (dynamic query + chunk generator), load.py (COPY + ACID chunk commit)
-│   ├── state/                        # state_manager.py (checkpoints), watermark.py (_etl_watermarks), history.py
-│   ├── schema/                       # contract.py (bảo vệ PK), evolution.py (ADD COLUMN tự động), init_schema.py
-│   ├── monitoring/                   # collect_errors.py & normalize_errors.py -> gom lỗi vào monitoring.error_records (JSONB)
-│   └── validate/                     # validate_source.py & validate_target.py
+│   ├── ingestion/                    # extractor.py (dynamic query + chunk generator), loader.py (COPY + ACID chunk commit)
+│   ├── core.py                       # Kết nối Source/Target, logger UTC & cảnh báo webhook
+│   ├── schema_manager.py             # Khởi tạo DDL Bronze, Schema Contract (bảo vệ PK) & Schema Evolution (ADD COLUMN)
+│   ├── state_store.py                # Checkpoints (_pipeline_checkpoints), watermarks & lịch sử chạy (_etl_run_history)
+│   ├── validator.py                  # Đo baseline nguồn & đối chiếu số dòng/cột/mốc thời gian tầng Bronze
+│   └── quality_monitor.py            # Chuẩn hóa & gom lỗi dbt vào monitoring.error_records (JSONB) + Quality Gate
 │
-├── tests/                            # 20 bài kiểm thử (Unit + Live PostgreSQL Integration)
+├── tests/                            # 23 bài kiểm thử (Unit + Live PostgreSQL Integration)
 │   ├── test_schema_contract.py       # Kiểm tra Schema Contract & ánh xạ kiểu dữ liệu Evolution
 │   ├── test_extract_query.py         # Kiểm tra sinh SQL động (Watermark, Resume >=, Timezone)
 │   ├── test_state_and_alert.py       # Kiểm tra cấu hình Checkpoint schema & Webhook Alert guard
-│   ├── test_airflow_orchestration.py # Kiểm tra AST DAG, TaskGroup, cờ CLI và roundtrip --skip-validate/--validate-only
+│   ├── test_airflow_orchestration.py # Kiểm tra AST DAG, TaskGroup, cờ CLI (kể cả monitoring) và roundtrip --skip-validate/--validate-only
 │   └── test_integration_pipeline.py  # Kiểm tra End-to-End Crash Recovery & Live Postgres ACID/Schema Evolution
 │
 ├── dbt_transform/
 │   ├── dbt_project.yml               # Cấu hình schema silver/gold, pre-hook timeout, store_failures -> test_failures
 │   ├── packages.yml                  # Khai báo dbt-labs/dbt_utils
 │   ├── profiles.yml                  # Kết nối PostgreSQL (threads: 4, connect_timeout: 60)
-│   ├── macros/                       # generate_schema_name.sql, unique_combination.sql, full_row_tests.sql
+│   ├── macros/                       # generate_schema_name.sql, full_row_tests.sql (gồm unique_combination)
 │   ├── snapshots/snp_sellers.sql     # SCD Type 2 theo dõi thay đổi vị trí người bán
 │   ├── models/staging/               # sources.yml, schema.yml & 7 model stg_* (dedup + incremental merge)
 │   ├── models/marts/                 # schema.yml, 5 Dimensions & 2 Facts (fact_orders, fact_sales)
@@ -311,12 +309,12 @@ Dự án áp dụng khung kiểm thử chất lượng 4 tầng kết hợp ki�
 
 | Tầng kiểm tra | Cơ chế / Selector | Nội dung kiểm định | Vị trí cấu hình |
 | :--- | :--- | :--- | :--- |
-| **1. Schema & Source / Bronze** | `contract.py`, `validate_target.py`, `source freshness`, `source:*` | Chặn thiếu cột PK từ nguồn; đối soát số dòng/mốc thời gian với baseline; cảnh báo freshness 24h / lỗi 48h; kiểm tra `not_null` / `unique` thô. | [src/schema/contract.py](file:///d:/code/personal_project/etl_ecommerce_data/src/schema/contract.py)<br>[dbt_transform/models/staging/sources.yml](file:///d:/code/personal_project/etl_ecommerce_data/dbt_transform/models/staging/sources.yml) |
+| **1. Schema & Source / Bronze** | `schema_manager.py`, `validator.py`, `source freshness`, `source:*` | Chặn thiếu cột PK từ nguồn; đối soát số dòng/mốc thời gian với baseline; cảnh báo freshness 24h / lỗi 48h; kiểm tra `not_null` / `unique` thô. | [src/schema_manager.py](file:///d:/code/personal_project/ecommerce_data_pipeline/src/schema_manager.py)<br>[dbt_transform/models/staging/sources.yml](file:///d:/code/personal_project/ecommerce_data_pipeline/dbt_transform/models/staging/sources.yml) |
 | **2. Silver Staging** | `staging --exclude source:*` | `not_null`, `unique`, `unique_combination`, và `accepted_values` cho `order_status`, `payment_type`, `review_score`. | [dbt_transform/models/staging/schema.yml](file:///d:/code/personal_project/etl_ecommerce_data/dbt_transform/models/staging/schema.yml) |
 | **3. Gold Schema** | `marts,test_type:generic` | Kiểm tra duy nhất Surrogate Keys và ràng buộc khóa ngoại (`relationships`) giữa Fact và toàn bộ Dimensions. | [dbt_transform/models/marts/schema.yml](file:///d:/code/personal_project/etl_ecommerce_data/dbt_transform/models/marts/schema.yml) |
 | **4. Gold Business Rules** | 6 singular tests (`assert_*.sql`) | Đối chiếu doanh thu & số lượng item giữa `fact_orders` và `fact_sales`, kiểm tra thứ tự ngày đơn hàng, giá/phí không âm, điểm review 1–5. | [dbt_transform/tests/](file:///d:/code/personal_project/etl_ecommerce_data/dbt_transform/tests/) |
 
-Bất kỳ bản ghi nào vi phạm test dbt đều được ghi toàn bộ dòng (`select *`) vào schema `test_failures` (cấu hình `+store_failures: true` trong [dbt_transform/dbt_project.yml](file:///d:/code/personal_project/etl_ecommerce_data/dbt_transform/dbt_project.yml#L34-L37)) và được [collect_errors.py](file:///d:/code/personal_project/etl_ecommerce_data/src/monitoring/collect_errors.py) chuẩn hóa (kèm `run_id`, `layer`, `table_name`, `test_name`, `column_name`, `error_reason`, `severity`, `row_data JSONB`) để đổ tập trung về bảng **`monitoring.error_records`**.
+Bất kỳ bản ghi nào vi phạm test dbt đều được ghi toàn bộ dòng (`select *`) vào schema `test_failures` (cấu hình `+store_failures: true` trong [dbt_transform/dbt_project.yml](file:///d:/code/personal_project/ecommerce_data_pipeline/dbt_transform/dbt_project.yml#L34-L37)) và được [quality_monitor.py](file:///d:/code/personal_project/ecommerce_data_pipeline/src/quality_monitor.py) (gọi qua `main.py --collect-errors` / `--quality-gate`) chuẩn hóa (kèm `run_id`, `layer`, `table_name`, `test_name`, `column_name`, `error_reason`, `severity`, `row_data JSONB`) để đổ tập trung về bảng **`monitoring.error_records`**.
 
 Các task `collect_*_errors` trong Airflow sử dụng `trigger_rule="all_done"` nên luôn thu thập đủ dữ liệu lỗi ngay cả khi `dbt test` thất bại, sau đó `*_quality_gate` mới kiểm tra ngưỡng `severity = 'error'` để quyết định cho phép chạy tiếp hay dừng DAG.
 
@@ -338,7 +336,7 @@ Chạy toàn bộ bộ kiểm thử tự động Python (Unit Tests, DAG AST, Cr
   GROUP BY layer, table_name, test_name, severity, error_reason
   ORDER BY total_errors DESC;
   ```
-- **Webhook Alerting ([alert.py](file:///d:/code/personal_project/etl_ecommerce_data/src/core/alert.py) & [olist_medallion_elt.py](file:///d:/code/personal_project/etl_ecommerce_data/airflow/dags/olist_medallion_elt.py#L60-L91))**: Gửi thông báo qua Slack/Discord khi task Airflow thất bại sau các lần retry (`on_failure_callback`).
+- **Webhook Alerting ([core.py](file:///d:/code/personal_project/ecommerce_data_pipeline/src/core.py) & [olist_medallion_elt.py](file:///d:/code/personal_project/ecommerce_data_pipeline/airflow/dags/olist_medallion_elt.py))**: Gửi thông báo qua Slack/Discord khi task Airflow thất bại sau các lần retry (`on_failure_callback`).
 - **Hệ thống Log & Metadata tách tầng**:
   - [logs/pipeline.log](file:///d:/code/personal_project/etl_ecommerce_data/logs/pipeline.log): Log Extract & Load chuẩn UTC (`RotatingFileHandler`).
   - [logs/dbt.log](file:///d:/code/personal_project/etl_ecommerce_data/logs/dbt.log): Log biên dịch SQL và kết quả chạy/test của dbt.
