@@ -111,7 +111,7 @@ jobs:
         run: |
           python -c "
           import pathlib, psycopg2
-          ddl = pathlib.Path('sql/raw/raw_table.sql').read_text(encoding='utf-8').replace('{schema}', 'bronze')
+          ddl = pathlib.Path('sql/bronze/bronze_ddl.sql').read_text(encoding='utf-8').replace('{schema}', 'bronze')
           conn = psycopg2.connect(host='localhost', port=5432, user='postgres', password='postgres_ci_password', dbname='olist_dwh')
           conn.autocommit = True
           with conn.cursor() as cur:
@@ -125,15 +125,15 @@ jobs:
           RUN_ID="ci_${GITHUB_RUN_ID:-local}"
           (cd dbt_transform && dbt deps && dbt parse --no-partial-parse)
           (cd dbt_transform && dbt test --select source:* --target-path /tmp/dbt_test_bronze_source)
-          python -m src.monitoring.collect_errors --collect --quality-gate --layer bronze --run-id "$RUN_ID" --target-dir /tmp/dbt_test_bronze_source
+          python main.py --collect-errors --quality-gate --layer bronze --run-id "$RUN_ID" --target-dir /tmp/dbt_test_bronze_source
           (cd dbt_transform && dbt run --select staging --full-refresh)
           (cd dbt_transform && dbt test --select staging --exclude source:* --target-path /tmp/dbt_test_silver)
-          python -m src.monitoring.collect_errors --collect --quality-gate --layer silver --run-id "$RUN_ID" --target-dir /tmp/dbt_test_silver
+          python main.py --collect-errors --quality-gate --layer silver --run-id "$RUN_ID" --target-dir /tmp/dbt_test_silver
           (cd dbt_transform && dbt snapshot)
           (cd dbt_transform && dbt run --select marts --full-refresh)
           (cd dbt_transform && dbt test --select marts,test_type:generic --target-path /tmp/dbt_test_gold_schema)
           (cd dbt_transform && dbt test --select test_type:singular --target-path /tmp/dbt_test_business_rules)
-          python -m src.monitoring.collect_errors --collect --quality-gate --layer gold --run-id "$RUN_ID" --target-dir /tmp/dbt_test_gold_schema /tmp/dbt_test_business_rules
+          python main.py --collect-errors --quality-gate --layer gold --run-id "$RUN_ID" --target-dir /tmp/dbt_test_gold_schema /tmp/dbt_test_business_rules
 
   docker-build:
     name: Docker Container Image Build
