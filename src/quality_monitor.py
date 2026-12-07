@@ -1,14 +1,123 @@
-import argparse
 import json
 from pathlib import Path
-import sys
+
 from sqlalchemy import inspect, text
+
 from src.config.settings import ERROR_RECORDS_TABLE, MONITORING_SCHEMA
-from src.core.connection import get_target_engine
-from src.core.logger import get_logger
-from src.monitoring.normalize_errors import infer_layer, normalize_failure_row
+from src.core import get_logger, get_target_engine
 
 logger = get_logger(__name__)
+
+SINGULAR_RULE_REASONS = {
+    "assert_delivered_orders_have_delivery_date": (
+        "Đơn hàng trạng thái 'delivered' nhưng thiếu ngày giao hàng thực tế (delivered_date_key NULL hoặc < 0)"
+    ),
+    "assert_fact_orders_match_sales_amount": (
+        "Tổng tiền mặt hàng trên fact_orders bị lệch so với tổng item_price trên fact_sales (> 0.01)"
+    ),
+    "assert_fact_orders_match_sales_items_count": (
+        "Số lượng mặt hàng trên fact_orders không khớp số dòng thực tế trên fact_sales"
+    ),
+    "assert_order_dates_chronology": (
+        "Thứ tự thời gian đơn hàng không hợp lệ (approved_date_key hoặc delivered_date_key nhỏ hơn purchase_date_key)"
+    ),
+    "assert_sales_amounts_positive": (
+        "Giá trị doanh thu hoặc phí vận chuyển âm (< 0) trên fact_sales"
+    ),
+    "assert_valid_review_score": (
+        "Điểm đánh giá review_score nằm ngoài khoảng hợp lệ 1.0 - 5.0"
+    ),
+}
+
+
+def infer_layer(node, fallback_layer=None):
+    if node.get("sources"):
+        return "bronze"
+
+    attached = str(node.get("attached_node") or "").lower()
+    refs = [str(r.get("name") or "").lower() for r in (node.get("refs") or []) if isinstance(r, dict)]
+    fqn = [str(x).lower() for x in (node.get("fqn") or [])]
+
+    if "staging" in fqn or ".stg_" in attached or ".snp_" in attached:
+        return "silver"
+    if any(name.startswith(("stg_", "snp_")) for name in refs):
+        return "silver"
+
+    if "marts" in fqn or ".dim_" in attached or ".fact_" in attached:
+        return "gold"
+    if any(name.startswith(("dim_", "fact_")) for name in refs):
+        return "gold"
+
+    return fallback_layer if fallback_layer in ("bronze", "silver", "gold") else "gold"
+
+
+def infer_table_name(node):
+    sources = node.get("sources") or []
+    if sources and isinstance(sources[0], list) and sources[0]:
+        return str(sources[0][-1])
+
+    attached = str(node.get("attached_node") or "")
+    if attached:
+        return attached.split(".")[-1]
+
+    refs = [str(r.get("name")) for r in (node.get("refs") or []) if isinstance(r, dict) and r.get("name")]
+    if refs:
+        unique_refs = list(dict.fromkeys(refs))
+        return unique_refs[0] if len(unique_refs) == 1 else " & ".join(unique_refs)
+
+    return str(node.get("name") or "unknown")
+
+
+def infer_test_info(node):
+    test_meta = node.get("test_metadata") or {}
+    col_name = node.get("column_name")
+
+    if not test_meta:
+        test_name = str(node.get("name") or "singular_test")
+        reason = SINGULAR_RULE_REASONS.get(test_name, f"Vi phạm quy tắc nghiệp vụ '{test_name}'")
+        return test_name, col_name, reason
+
+    kwargs = test_meta.get("kwargs") or {}
+    if not col_name and kwargs.get("column_name"):
+        col_name = str(kwargs["column_name"])
+    short_name = str(test_meta.get("name") or node.get("name") or "generic_test")
+
+    if short_name == "not_null":
+        reason = f"Cột '{col_name}' bị NULL" if col_name else "Giá trị bắt buộc bị NULL"
+    elif short_name == "unique":
+        reason = f"Giá trị cột '{col_name}' bị trùng lặp" if col_name else "Khóa chính bị trùng lặp"
+    elif short_name == "unique_combination":
+        cols = kwargs.get("combination_of_columns") or []
+        if not col_name and cols:
+            col_name = ", ".join(str(c) for c in cols)
+        reason = f"Tổ hợp cột ({col_name}) bị trùng lặp" if col_name else "Tổ hợp khóa bị trùng lặp"
+    elif short_name == "accepted_values":
+        reason = f"Giá trị cột '{col_name}' nằm ngoài tập hợp lệ {kwargs.get('values') or []}"
+    elif short_name == "relationships":
+        reason = f"Vi phạm khóa ngoại '{col_name}' -> {kwargs.get('to') or ''}({kwargs.get('field') or ''})"
+    elif short_name == "positive_value":
+        reason = f"Giá trị cột '{col_name}' bị âm (< 0)"
+    else:
+        reason = f"Vi phạm kiểm định '{short_name}'" + (f" trên cột '{col_name}'" if col_name else "")
+
+    return short_name, col_name, reason
+
+
+def normalize_failure_row(row_dict, run_id, layer, node, severity="error"):
+    clean_row = {k: v for k, v in row_dict.items() if k != "_duplicate_count"}
+    table_name = infer_table_name(node)
+    test_name, column_name, error_reason = infer_test_info(node)
+
+    return {
+        "run_id": str(run_id),
+        "layer": str(layer),
+        "table_name": str(table_name),
+        "test_name": str(test_name),
+        "column_name": str(column_name) if column_name is not None else None,
+        "error_reason": str(error_reason),
+        "severity": str(severity),
+        "row_data_json": json.dumps(clean_row, ensure_ascii=False, default=str),
+    }
 
 
 def init_monitoring_schema(tgt_engine, monitoring_schema=MONITORING_SCHEMA):
@@ -77,22 +186,9 @@ def collect_dbt_errors(
     warn_tests_count = 0
 
     with tgt_engine.begin() as conn:
-        if layer:
-            conn.execute(
-                text(
-                    f'DELETE FROM "{monitoring_schema}"."{ERROR_RECORDS_TABLE}" '
-                    "WHERE run_id = :run_id AND layer = :layer;"
-                ),
-                {"run_id": str(run_id), "layer": layer},
-            )
-        else:
-            conn.execute(
-                text(
-                    f'DELETE FROM "{monitoring_schema}"."{ERROR_RECORDS_TABLE}" '
-                    "WHERE run_id = :run_id;"
-                ),
-                {"run_id": str(run_id)},
-            )
+        delete_where = "WHERE run_id = :run_id AND layer = :layer;" if layer else "WHERE run_id = :run_id;"
+        delete_params = {"run_id": str(run_id), "layer": layer} if layer else {"run_id": str(run_id)}
+        conn.execute(text(f'DELETE FROM "{monitoring_schema}"."{ERROR_RECORDS_TABLE}" {delete_where}'), delete_params)
 
         inspector = inspect(conn)
         for dir_item in target_dirs:
@@ -118,37 +214,23 @@ def collect_dbt_errors(
                 else:
                     error_tests_count += 1
 
-                unique_id = res.get("unique_id", "")
-                node = nodes.get(unique_id, {})
+                node = nodes.get(res.get("unique_id", ""), {})
                 resolved_layer = infer_layer(node, fallback_layer=layer)
                 rel_schema, rel_table = _resolve_failure_relation(node, failure_schema=failure_schema)
 
                 normalized_batch = []
-                failures_count = res.get("failures") or 0
-                if failures_count > 0 and rel_table and inspector.has_table(rel_table, schema=rel_schema):
+                if (res.get("failures") or 0) > 0 and rel_table and inspector.has_table(rel_table, schema=rel_schema):
                     rows = conn.execute(text(f'SELECT * FROM "{rel_schema}"."{rel_table}";')).mappings().all()
-                    for r in rows:
-                        normalized_batch.append(
-                            normalize_failure_row(
-                                dict(r),
-                                run_id=run_id,
-                                layer=resolved_layer,
-                                node=node,
-                                severity=severity,
-                            )
-                        )
+                    normalized_batch = [
+                        normalize_failure_row(dict(r), run_id=run_id, layer=resolved_layer, node=node, severity=severity)
+                        for r in rows
+                    ]
 
                 if status in ("fail", "error") and not normalized_batch:
                     fallback_row = {"message": res.get("message") or f"dbt test {status}"}
-                    normalized_batch.append(
-                        normalize_failure_row(
-                            fallback_row,
-                            run_id=run_id,
-                            layer=resolved_layer,
-                            node=node,
-                            severity="error",
-                        )
-                    )
+                    normalized_batch = [
+                        normalize_failure_row(fallback_row, run_id=run_id, layer=resolved_layer, node=node, severity="error")
+                    ]
 
                 if normalized_batch:
                     conn.execute(insert_sql, normalized_batch)
@@ -206,9 +288,7 @@ def evaluate_quality_gate(
         cnt = int(r["cnt"])
         if r["severity"] == "error":
             error_rows += cnt
-            error_details.append(
-                f"  - [{r['table_name']}.{r['test_name']}] {cnt} dòng: {r['error_reason']}"
-            )
+            error_details.append(f"  - [{r['table_name']}.{r['test_name']}] {cnt} dòng: {r['error_reason']}")
         else:
             warn_rows += cnt
             logger.warning(
@@ -234,49 +314,3 @@ def evaluate_quality_gate(
         "error_rows": error_rows,
         "warn_rows": warn_rows,
     }
-
-
-def _parse_args(argv=None):
-    parser = argparse.ArgumentParser(description="Thu thập lỗi dbt test vào monitoring.error_records")
-    parser.add_argument("--collect", action="store_true", help="Thu thập các lỗi từ dbt run_results/test_failures")
-    parser.add_argument("--quality-gate", action="store_true", help="Kiểm tra ngưỡng lỗi để quyết định PASS/FAIL")
-    parser.add_argument("--layer", choices=["bronze", "silver", "gold"], default=None)
-    parser.add_argument("--run-id", required=True, help="Định danh run_id của pipeline/Airflow")
-    parser.add_argument("--target-dir", nargs="+", required=True, help="Danh sách thư mục --target-path của dbt test")
-    return parser.parse_args(argv)
-
-
-def main():
-    args = _parse_args(sys.argv[1:])
-    if not args.collect and not args.quality_gate:
-        logger.error("Cần truyền ít nhất một cờ --collect hoặc --quality-gate.")
-        sys.exit(2)
-
-    tgt_engine = get_target_engine()
-    try:
-        if args.collect:
-            collect_dbt_errors(
-                target_dirs=args.target_dir,
-                run_id=args.run_id,
-                layer=args.layer,
-                tgt_engine=tgt_engine,
-            )
-        if args.quality_gate:
-            if not args.layer:
-                logger.error("Cần truyền --layer khi chạy --quality-gate.")
-                sys.exit(2)
-            evaluate_quality_gate(
-                run_id=args.run_id,
-                layer=args.layer,
-                target_dirs=args.target_dir,
-                tgt_engine=tgt_engine,
-            )
-    except Exception as exc:
-        logger.error(f"Lỗi tại monitoring collector/quality gate: {exc}")
-        sys.exit(1)
-    finally:
-        tgt_engine.dispose()
-
-
-if __name__ == "__main__":
-    main()

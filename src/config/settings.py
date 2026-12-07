@@ -3,18 +3,15 @@ from pathlib import Path
 from urllib.parse import quote_plus
 from dotenv import load_dotenv
 import yaml
-from sqlalchemy import create_engine
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 LOGS_DIR = BASE_DIR / "logs"
 VALIDATE_SQL_PATH_SOURCE = BASE_DIR / "sql" / "source" / "validate_source.sql"
-VALIDATE_SQL_PATH_BRONZE = BASE_DIR / "sql" / "raw" / "validate_bronze.sql"
-VALIDATE_SQL_PATH_STAGING = VALIDATE_SQL_PATH_BRONZE
-STAGING_DDL_SQL_PATH = BASE_DIR / "sql" / "raw" / "raw_table.sql"
+VALIDATE_SQL_PATH_BRONZE = BASE_DIR / "sql" / "bronze" / "validate_bronze.sql"
+BRONZE_DDL_SQL_PATH = BASE_DIR / "sql" / "bronze" / "bronze_ddl.sql"
 
-for directory in [BASE_DIR, LOGS_DIR]:
-    directory.mkdir(parents=True, exist_ok=True)
+LOGS_DIR.mkdir(parents=True, exist_ok=True)
  
 load_dotenv(BASE_DIR / ".env")
 
