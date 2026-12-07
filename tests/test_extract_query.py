@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
-from src.ingestion.extract import build_dynamic_query
+from src.ingestion.extractor import build_dynamic_query
 
 
 class TestExtractQueryBuilder(unittest.TestCase):
@@ -60,7 +60,7 @@ class TestExtractQueryBuilder(unittest.TestCase):
         self.assertIn("ORDER BY [order_purchase_timestamp] ASC, [order_id] ASC", q_resume)
 
     def test_build_dynamic_query_timezone_aware_cutoff(self):
-        import src.ingestion.extract as extract_mod
+        import src.ingestion.extractor as extract_mod
 
         wm_rule = {
             "strategy": "watermark",

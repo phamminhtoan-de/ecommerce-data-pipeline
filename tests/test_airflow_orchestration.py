@@ -10,59 +10,51 @@ class TestAirflowOrchestration(unittest.TestCase):
     def test_airflow_dag_ast_structure_and_tasks(self):
         dags_dir = Path(__file__).resolve().parents[1] / "airflow" / "dags"
         dag_path = dags_dir / "olist_medallion_elt.py"
-        tasks_dir = dags_dir / "olist_tasks"
-        airflowignore_path = dags_dir / ".airflowignore"
 
-        self.assertTrue(airflowignore_path.exists(), "Thiếu .airflowignore để bỏ qua olist_tasks/")
-        self.assertIn("olist_tasks/", airflowignore_path.read_text(encoding="utf-8"))
+        self.assertTrue(dag_path.exists(), "Thiếu file DAG olist_medallion_elt.py")
+        self.assertFalse((dags_dir / "olist_tasks").exists(), "Thư mục olist_tasks/ phải được gộp gọn")
 
-        module_paths = [
-            dag_path,
-            tasks_dir / "config.py",
-            tasks_dir / "callbacks.py",
-            tasks_dir / "bronze_stage.py",
-            tasks_dir / "silver_stage.py",
-            tasks_dir / "gold_stage.py",
-        ]
-        sources = [p.read_text(encoding="utf-8") for p in module_paths]
-        combined_source = "\n".join(sources)
-        combined_compact = " ".join(combined_source.split())
+        source = dag_path.read_text(encoding="utf-8")
+        compact = " ".join(source.split())
 
         dag_call = None
         task_ids = []
         group_ids = []
+        gate_layers = []
         constants = {}
-        for mod_path, mod_src in zip(module_paths, sources):
-            tree = ast.parse(mod_src, filename=str(mod_path))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.RShift, ast.LShift)):
-                    self.assertFalse(
-                        isinstance(node.left, ast.List) and isinstance(node.right, ast.List),
-                        f"Không được nối trực tiếp list >> list trong {mod_path.name}",
-                    )
-                elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                    name = node.targets[0].id
-                    if name in {
-                        "BRONZE_TABLES",
-                        "SILVER_MODELS",
-                        "GOLD_DIM_BASE_MODELS",
-                        "GOLD_DIM_DEPENDENT_MODELS",
-                        "GOLD_FACT_MODELS",
-                        "GOLD_BUSINESS_RULES",
-                    }:
-                        constants[name] = ast.literal_eval(node.value)
-                elif isinstance(node, ast.Call):
-                    func_name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
-                    if func_name == "DAG":
-                        dag_call = node
-                    elif func_name == "BashOperator":
-                        for kw in node.keywords:
-                            if kw.arg == "task_id" and isinstance(kw.value, ast.Constant):
-                                task_ids.append(kw.value.value)
-                    elif func_name == "TaskGroup":
-                        for kw in node.keywords:
-                            if kw.arg == "group_id" and isinstance(kw.value, ast.Constant):
-                                group_ids.append(kw.value.value)
+
+        tree = ast.parse(source, filename=str(dag_path))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.RShift, ast.LShift)):
+                self.assertFalse(
+                    isinstance(node.left, ast.List) and isinstance(node.right, ast.List),
+                    f"Không được nối trực tiếp list >> list trong {dag_path.name}",
+                )
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if name in {
+                    "BRONZE_TABLES",
+                    "SILVER_MODELS",
+                    "GOLD_DIM_BASE_MODELS",
+                    "GOLD_DIM_DEPENDENT_MODELS",
+                    "GOLD_FACT_MODELS",
+                    "GOLD_BUSINESS_RULES",
+                }:
+                    constants[name] = ast.literal_eval(node.value)
+            elif isinstance(node, ast.Call):
+                func_name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                if func_name == "DAG":
+                    dag_call = node
+                elif func_name == "BashOperator":
+                    for kw in node.keywords:
+                        if kw.arg == "task_id" and isinstance(kw.value, ast.Constant):
+                            task_ids.append(kw.value.value)
+                elif func_name == "TaskGroup":
+                    for kw in node.keywords:
+                        if kw.arg == "group_id" and isinstance(kw.value, ast.Constant):
+                            group_ids.append(kw.value.value)
+                elif func_name == "_build_error_gate" and node.args and isinstance(node.args[0], ast.Constant):
+                    gate_layers.append(node.args[0].value)
 
         self.assertIsNotNone(dag_call, "Không tìm thấy khai báo DAG trong olist_medallion_elt.py")
         dag_kwargs = {
@@ -89,18 +81,13 @@ class TestAirflowOrchestration(unittest.TestCase):
                 "validate_bronze",
                 "dbt_test_bronze_source",
                 "dbt_source_freshness",
-                "collect_bronze_errors",
-                "bronze_quality_gate",
                 "dbt_deps",
                 "dbt_test_silver",
-                "collect_silver_errors",
-                "silver_quality_gate",
                 "dbt_snapshot",
                 "dbt_test_gold_schema",
-                "collect_gold_errors",
-                "gold_quality_gate",
             ],
         )
+        self.assertEqual(gate_layers, ["bronze", "silver", "gold"])
         self.assertEqual(
             constants.get("BRONZE_TABLES"),
             ["customers", "orders", "order_items", "order_payments", "order_reviews", "products", "sellers"],
@@ -123,18 +110,20 @@ class TestAirflowOrchestration(unittest.TestCase):
         self.assertEqual(len(constants.get("GOLD_BUSINESS_RULES", [])), 6)
 
         for dep_edge in (
+            "collect_task >> gate_task",
             "check_target_postgres >> init_bronze_schema",
             "[check_source_sqlserver, init_bronze_schema] >> extract_load_bronze",
             "extract_load_bronze >> [validate_bronze, dbt_test_bronze_source, dbt_source_freshness]",
-            "dbt_test_bronze_source >> collect_bronze_errors >> bronze_quality_gate",
-            "dbt_silver >> dbt_test_silver >> collect_silver_errors >> silver_quality_gate >> dbt_snapshot",
+            "dbt_test_bronze_source >> collect_bronze_errors",
+            "dbt_silver >> dbt_test_silver >> collect_silver_errors",
+            "silver_quality_gate >> dbt_snapshot",
             "dbt_gold >> [dbt_test_gold_schema, dbt_test_business_rules]",
-            "[dbt_test_gold_schema, dbt_test_business_rules] >> collect_gold_errors >> gold_quality_gate",
+            "[dbt_test_gold_schema, dbt_test_business_rules] >> collect_gold_errors",
             'silver["dbt_deps"] >> [bronze["dbt_test_bronze_source"], bronze["dbt_source_freshness"]]',
             '[bronze["validate_bronze"], bronze["bronze_quality_gate"]] >> silver["dbt_silver"]',
             'silver["dbt_snapshot"] >> gold["dbt_gold"]',
         ):
-            self.assertIn(dep_edge, combined_compact)
+            self.assertIn(dep_edge, compact)
 
         for expected_flag in (
             "--preflight-source",
@@ -148,30 +137,25 @@ class TestAirflowOrchestration(unittest.TestCase):
             "--select staging --exclude source:* --target-path /tmp/dbt_test_silver",
             "--select marts,test_type:generic --target-path /tmp/dbt_test_gold_schema",
             "--select {rule_name} --target-path /tmp/dbt_test_{rule_name}",
-            "src.monitoring.collect_errors",
-            "--collect --layer bronze",
-            "--quality-gate --layer bronze",
-            "--collect --layer silver",
-            "--quality-gate --layer silver",
-            "--collect --layer gold",
-            "--quality-gate --layer gold",
+            "main.py --collect-errors --layer {layer}",
+            "main.py --quality-gate --layer {layer}",
+            'trigger_rule="all_done"',
         ):
-            self.assertIn(expected_flag, combined_source)
+            self.assertIn(expected_flag, source)
 
-        self.assertEqual(combined_source.count('trigger_rule="all_done"'), 3)
-
-        self.assertIn('gold_tasks["dim_location"] >> [gold_tasks["dim_customer"], gold_tasks["dim_seller"]]', combined_compact)
-        self.assertIn('>> gold_tasks["fact_orders"]', combined_compact)
-        self.assertIn('>> gold_tasks["fact_sales"]', combined_compact)
-        self.assertIn("dbt.cli.main", combined_source)
-        self.assertNotIn("src.transformation.dbt_runner", combined_source)
-        self.assertIn("retry_exponential_backoff=True", combined_source)
+        self.assertIn('gold_tasks["dim_location"] >> [gold_tasks["dim_customer"], gold_tasks["dim_seller"]]', compact)
+        self.assertIn('>> gold_tasks["fact_orders"]', compact)
+        self.assertIn('>> gold_tasks["fact_sales"]', compact)
+        self.assertIn("dbt.cli.main", source)
+        self.assertNotIn("src.monitoring.collect_errors", source)
+        self.assertNotIn("src.transformation.dbt_runner", source)
+        self.assertIn("retry_exponential_backoff=True", source)
 
     def test_connection_delegates_retry_to_airflow(self):
-        import src.core.connection as conn_mod
+        import src.core as core_mod
 
-        self.assertFalse(hasattr(conn_mod, "retry_on_db_error"))
-        self.assertTrue(callable(conn_mod.test_connections))
+        self.assertFalse(hasattr(core_mod, "retry_on_db_error"))
+        self.assertTrue(callable(core_mod.test_connections))
 
     def test_main_preflight_checks_connections_and_exits_early(self):
         import main
@@ -179,14 +163,12 @@ class TestAirflowOrchestration(unittest.TestCase):
         with patch.object(sys, "argv", ["main.py", "--preflight"]), \
              patch.object(main, "test_connections") as mock_test_conn, \
              patch.object(main, "init_bronze_schema") as mock_init_schema, \
-             patch.object(main, "get_source_engine") as mock_src_engine, \
-             patch.object(main, "get_target_engine") as mock_tgt_engine:
+             patch.object(main, "dispose_engines") as mock_dispose:
             main.main()
 
         mock_test_conn.assert_called_once()
         mock_init_schema.assert_not_called()
-        mock_src_engine.return_value.dispose.assert_called_once()
-        mock_tgt_engine.return_value.dispose.assert_called_once()
+        mock_dispose.assert_called_once_with(source=True, target=True)
 
     def test_main_preflight_source_and_target_separately(self):
         import main
@@ -194,26 +176,22 @@ class TestAirflowOrchestration(unittest.TestCase):
         with patch.object(sys, "argv", ["main.py", "--preflight-source"]), \
              patch.object(main, "test_source_connection") as mock_src_conn, \
              patch.object(main, "test_target_connection") as mock_tgt_conn, \
-             patch.object(main, "get_source_engine") as mock_src_engine, \
-             patch.object(main, "get_target_engine") as mock_tgt_engine:
+             patch.object(main, "dispose_engines") as mock_dispose:
             main.main()
 
         mock_src_conn.assert_called_once()
         mock_tgt_conn.assert_not_called()
-        mock_src_engine.return_value.dispose.assert_called_once()
-        mock_tgt_engine.return_value.dispose.assert_not_called()
+        mock_dispose.assert_called_once_with(source=True, target=False)
 
         with patch.object(sys, "argv", ["main.py", "--preflight-target"]), \
              patch.object(main, "test_source_connection") as mock_src_conn, \
              patch.object(main, "test_target_connection") as mock_tgt_conn, \
-             patch.object(main, "get_source_engine") as mock_src_engine, \
-             patch.object(main, "get_target_engine") as mock_tgt_engine:
+             patch.object(main, "dispose_engines") as mock_dispose:
             main.main()
 
         mock_src_conn.assert_not_called()
         mock_tgt_conn.assert_called_once()
-        mock_src_engine.return_value.dispose.assert_not_called()
-        mock_tgt_engine.return_value.dispose.assert_called_once()
+        mock_dispose.assert_called_once_with(source=False, target=True)
 
     def test_main_preflight_init_schema_initializes_bronze_and_metadata(self):
         import main
@@ -224,8 +202,8 @@ class TestAirflowOrchestration(unittest.TestCase):
              patch.object(main, "init_checkpoint_manager") as mock_init_ckpt, \
              patch.object(main, "init_monitoring_schema") as mock_init_mon, \
              patch.object(main, "get_watermark_states") as mock_get_wm, \
-             patch.object(main, "get_source_engine") as mock_src_engine, \
-             patch.object(main, "get_target_engine") as mock_tgt_engine:
+             patch.object(main, "get_target_engine"), \
+             patch.object(main, "dispose_engines") as mock_dispose:
             main.main()
 
         mock_test_conn.assert_called_once()
@@ -233,8 +211,7 @@ class TestAirflowOrchestration(unittest.TestCase):
         mock_init_ckpt.assert_called_once()
         mock_init_mon.assert_called_once()
         mock_get_wm.assert_called_once()
-        mock_src_engine.return_value.dispose.assert_called_once()
-        mock_tgt_engine.return_value.dispose.assert_called_once()
+        mock_dispose.assert_called_once_with(source=True, target=True)
 
     def test_main_single_table_flag_filters_execution(self):
         import main
@@ -268,7 +245,8 @@ class TestAirflowOrchestration(unittest.TestCase):
              patch.object(main, "_process_single_table_worker", return_value=("orders", fake_stat)) as mock_worker, \
              patch.object(main, "validate_staging_against_baseline") as mock_validate, \
              patch.object(main, "mark_all_checkpoints_completed") as mock_mark_done, \
-             patch.object(main, "save_pipeline_run_history") as mock_history:
+             patch.object(main, "save_pipeline_run_history") as mock_history, \
+             patch.object(main, "dispose_engines"):
             main.main()
 
         self.assertEqual(mock_baseline.call_args.kwargs["target_tables"], ["orders"])
@@ -291,7 +269,8 @@ class TestAirflowOrchestration(unittest.TestCase):
              patch.object(main, "init_checkpoint_manager") as mock_init_ckpt, \
              patch.object(main, "init_monitoring_schema") as mock_init_mon, \
              patch.object(main, "get_watermark_states") as mock_get_wm, \
-             patch.object(main, "get_target_engine") as mock_tgt_engine:
+             patch.object(main, "get_target_engine"), \
+             patch.object(main, "dispose_engines") as mock_dispose:
             main.main()
 
         mock_test_conn.assert_not_called()
@@ -299,7 +278,54 @@ class TestAirflowOrchestration(unittest.TestCase):
         mock_init_ckpt.assert_called_once()
         mock_init_mon.assert_called_once()
         mock_get_wm.assert_called_once()
-        mock_tgt_engine.return_value.dispose.assert_called_once()
+        mock_dispose.assert_called_once_with(source=False, target=True)
+
+    def test_main_monitoring_collect_errors_and_quality_gate_cli(self):
+        import main
+
+        with patch.object(
+            sys,
+            "argv",
+            [
+                "main.py",
+                "--collect-errors",
+                "--quality-gate",
+                "--layer",
+                "silver",
+                "--run-id",
+                "run_cli_1",
+                "--target-dir",
+                "/tmp/dbt_test_silver",
+            ],
+        ), \
+             patch.object(main, "get_target_engine") as mock_tgt_engine, \
+             patch.object(main, "collect_dbt_errors") as mock_collect, \
+             patch.object(main, "evaluate_quality_gate") as mock_gate, \
+             patch.object(main, "dispose_engines") as mock_dispose:
+            main.main()
+
+        mock_collect.assert_called_once_with(
+            target_dirs=["/tmp/dbt_test_silver"],
+            run_id="run_cli_1",
+            layer="silver",
+            tgt_engine=mock_tgt_engine.return_value,
+        )
+        mock_gate.assert_called_once_with(
+            run_id="run_cli_1",
+            layer="silver",
+            target_dirs=["/tmp/dbt_test_silver"],
+            tgt_engine=mock_tgt_engine.return_value,
+        )
+        mock_dispose.assert_called_once_with(source=False, target=True)
+
+        with patch.object(
+            sys,
+            "argv",
+            ["main.py", "--quality-gate", "--run-id", "run_cli_1", "--target-dir", "/tmp/dbt_test_silver"],
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                main.main()
+            self.assertEqual(ctx.exception.code, 2)
 
     def test_main_skip_validate_and_validate_only_roundtrip(self):
         import main
@@ -340,7 +366,8 @@ class TestAirflowOrchestration(unittest.TestCase):
                  patch.object(main, "_process_single_table_worker", return_value=("orders", fake_stat)), \
                  patch.object(main, "validate_staging_against_baseline") as mock_validate_el, \
                  patch.object(main, "mark_all_checkpoints_completed"), \
-                 patch.object(main, "save_pipeline_run_history"):
+                 patch.object(main, "save_pipeline_run_history"), \
+                 patch.object(main, "dispose_engines"):
                 main.main()
 
             mock_validate_el.assert_not_called()
@@ -350,8 +377,9 @@ class TestAirflowOrchestration(unittest.TestCase):
             with patch.object(
                 sys, "argv", ["main.py", "--validate-only", "--table", "orders", "--run-id", run_id]
             ), \
-                 patch.object(main, "get_target_engine") as mock_tgt_engine, \
-                 patch.object(main, "validate_staging_against_baseline") as mock_validate_only:
+                 patch.object(main, "get_target_engine"), \
+                 patch.object(main, "validate_staging_against_baseline") as mock_validate_only, \
+                 patch.object(main, "dispose_engines") as mock_dispose:
                 main.main()
 
             mock_validate_only.assert_called_once()
@@ -360,7 +388,7 @@ class TestAirflowOrchestration(unittest.TestCase):
             self.assertEqual(passed_baseline["orders"]["source_row_count"], 5)
             self.assertEqual(passed_baseline["orders"]["expected_columns"], ["order_id", "customer_id"])
             self.assertEqual(passed_stats, {"orders": fake_stat})
-            mock_tgt_engine.return_value.dispose.assert_called_once()
+            mock_dispose.assert_called_once_with(source=False, target=True)
 
 
 if __name__ == "__main__":

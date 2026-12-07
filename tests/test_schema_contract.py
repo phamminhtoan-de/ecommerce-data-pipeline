@@ -1,10 +1,10 @@
 import unittest
-from src.ingestion.extract import resolve_table_name
-from src.schema.contract import (
+from src.ingestion.extractor import resolve_table_name
+from src.schema_manager import (
     SchemaValidationError,
+    map_source_type_to_postgres,
     resolve_and_validate_columns,
 )
-from src.schema.evolution import map_source_type_to_postgres
 
 
 class TestSchemaContractAndEvolution(unittest.TestCase):

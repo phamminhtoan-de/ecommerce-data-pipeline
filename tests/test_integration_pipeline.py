@@ -10,25 +10,24 @@ import pandas as pd
 from sqlalchemy import inspect, text
 
 import main
-import src.state.state_manager as state_manager_mod
+import src.state_store as state_mod
 from src.config.settings import EXTRACT_PIPELINE_RULES
-from src.core.connection import get_target_engine
-from src.ingestion.extract import extract_table
-from src.ingestion.load import ChunkLoadError, stream_load_table_to_postgres
-from src.monitoring.collect_errors import collect_dbt_errors, evaluate_quality_gate
-from src.monitoring.normalize_errors import (
+from src.core import get_target_engine
+from src.ingestion.loader import ChunkLoadError, stream_load_table_to_postgres
+from src.quality_monitor import (
+    collect_dbt_errors,
+    evaluate_quality_gate,
     infer_layer,
     infer_table_name,
     infer_test_info,
     normalize_failure_row,
 )
-from src.schema.evolution import sync_target_schema_evolution
-from src.schema.init_schema import init_bronze_schema
-from src.state.history import save_pipeline_run_history
-from src.state.state_manager import (
+from src.schema_manager import init_bronze_schema, sync_target_schema_evolution
+from src.state_store import (
     get_active_checkpoints,
     init_checkpoint_manager,
     mark_all_checkpoints_completed,
+    save_pipeline_run_history,
 )
 
 
@@ -231,7 +230,7 @@ class TestPostgresLiveIntegration(unittest.TestCase):
             )
             raise RuntimeError("Simulated mid-stream crash on chunk 2")
 
-        with patch.object(state_manager_mod, "CHECKPOINT_SCHEMA", self.META_SCHEMA):
+        with patch.object(state_mod, "CHECKPOINT_SCHEMA", self.META_SCHEMA):
             init_checkpoint_manager(self.engine)
 
             with self.assertRaises(ChunkLoadError):
