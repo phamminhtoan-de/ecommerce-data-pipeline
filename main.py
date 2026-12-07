@@ -1,36 +1,35 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import re
 import sys
 import time
-from datetime import datetime, timezone
+
 from src.config.settings import ETL_MAX_WORKERS, EXTRACT_PIPELINE_RULES, LOGS_DIR, TGT_DB_SCHEMA
-from src.core.alert import send_alert_webhook
-from src.core.connection import (
+from src.core import (
+    dispose_engines,
+    get_logger,
     get_source_engine,
     get_target_engine,
+    send_alert_webhook,
     test_connections,
     test_source_connection,
     test_target_connection,
 )
-from src.core.logger import get_logger
-from src.ingestion.extract import build_dynamic_query, extract_from_sqlserver, extract_table
-from src.ingestion.load import load_single_table
-from src.monitoring.collect_errors import init_monitoring_schema
-from src.schema.contract import SchemaValidationError
-from src.schema.init_schema import init_bronze_schema
-from src.state.history import save_pipeline_run_history
-from src.state.state_manager import (
+from src.ingestion.extractor import build_dynamic_query, extract_table
+from src.ingestion.loader import load_single_table
+from src.quality_monitor import collect_dbt_errors, evaluate_quality_gate, init_monitoring_schema
+from src.schema_manager import SchemaValidationError, init_bronze_schema
+from src.state_store import (
     get_active_checkpoints,
+    get_watermark_states,
     init_checkpoint_manager,
     mark_all_checkpoints_completed,
+    save_pipeline_run_history,
 )
-from src.state.watermark import get_watermark_states
-from src.validate.validate_source import measure_source_baseline
-from src.validate.validate_target import validate_staging_against_baseline
+from src.validator import measure_source_baseline, validate_staging_against_baseline
 
 logger = get_logger(__name__)
 
@@ -105,19 +104,31 @@ def _load_validation_snapshots(run_id, expected_tables):
     return source_baseline, pipeline_stats
 
 
+def _init_all_schemas(tgt_engine, target_schema=TGT_DB_SCHEMA):
+    init_bronze_schema(tgt_engine, target_schema=target_schema)
+    init_checkpoint_manager(tgt_engine)
+    init_monitoring_schema(tgt_engine)
+    get_watermark_states(tgt_engine, tgt_schema=target_schema)
+
+
+def _run_cli_action(error_prefix, action, dispose_source=False, dispose_target=False, alert_on_error=True):
+    try:
+        action()
+    except Exception as exc:
+        err_msg = f"{error_prefix}: {exc}"
+        logger.error(err_msg)
+        if alert_on_error:
+            send_alert_webhook(err_msg)
+        sys.exit(1)
+    finally:
+        dispose_engines(source=dispose_source, target=dispose_target)
+
+
 def _parse_cli_args(argv=None):
-    parser = argparse.ArgumentParser(description="Olist E-Commerce Medallion Bronze Pipeline")
+    parser = argparse.ArgumentParser(description="Olist E-Commerce Medallion Pipeline CLI")
     parser.add_argument("--preflight", action="store_true", help="Kiểm tra kết nối Source và Target DB rồi thoát")
-    parser.add_argument(
-        "--preflight-source",
-        action="store_true",
-        help="Chỉ kiểm tra kết nối Source DB (SQL Server) rồi thoát",
-    )
-    parser.add_argument(
-        "--preflight-target",
-        action="store_true",
-        help="Chỉ kiểm tra kết nối Target DB (PostgreSQL) rồi thoát",
-    )
+    parser.add_argument("--preflight-source", action="store_true", help="Chỉ kiểm tra kết nối Source DB (SQL Server)")
+    parser.add_argument("--preflight-target", action="store_true", help="Chỉ kiểm tra kết nối Target DB (PostgreSQL)")
     parser.add_argument(
         "--init-schema",
         action="store_true",
@@ -128,16 +139,16 @@ def _parse_cli_args(argv=None):
         action="store_true",
         help="Bỏ qua bước đối chiếu Bronze trong tiến trình EL để chạy ở task validate riêng",
     )
-    parser.add_argument(
-        "--validate-only",
-        action="store_true",
-        help="Chỉ chạy đối chiếu tầng Bronze với baseline nguồn",
-    )
+    parser.add_argument("--validate-only", action="store_true", help="Chỉ chạy đối chiếu tầng Bronze với baseline nguồn")
+    parser.add_argument("--collect-errors", action="store_true", help="Thu thập các lỗi từ dbt run_results/test_failures")
+    parser.add_argument("--quality-gate", action="store_true", help="Kiểm tra ngưỡng lỗi monitoring để quyết định PASS/FAIL")
+    parser.add_argument("--layer", choices=["bronze", "silver", "gold"], default=None, help="Tầng Medallion cho monitoring")
+    parser.add_argument("--target-dir", nargs="+", default=None, help="Danh sách thư mục --target-path của dbt test")
     parser.add_argument(
         "--run-id",
         type=str,
         default=None,
-        help="Định danh lần chạy dùng để lưu/đọc snapshot baseline giữa task EL và task validate",
+        help="Định danh lần chạy dùng cho snapshot đối soát và monitoring",
     )
     parser.add_argument("--sequential", action="store_true", help="Chạy tuần tự thay vì ThreadPoolExecutor")
     parser.add_argument(
@@ -148,6 +159,14 @@ def _parse_cli_args(argv=None):
         help="Tên logical bảng cần nạp (lặp lại hoặc phân tách dấu phẩy, vd: --table orders)",
     )
     args = parser.parse_args(argv)
+
+    if args.collect_errors or args.quality_gate:
+        if not args.run_id:
+            parser.error("Cần truyền --run-id khi chạy --collect-errors hoặc --quality-gate.")
+        if not args.target_dir:
+            parser.error("Cần truyền --target-dir khi chạy --collect-errors hoặc --quality-gate.")
+        if args.quality_gate and not args.layer:
+            parser.error("Cần truyền --layer khi chạy --quality-gate.")
 
     target_tables = None
     if args.tables:
@@ -216,156 +235,86 @@ def _process_single_table_worker(
         chunk_stream=chunk_stream,
         tgt_engine=tgt_engine,
         tgt_schema=target_schema,
+        batch_id=batch_id,
     )
     return logical_name, stat
 
 
-def main():
-    args, target_tables = _parse_cli_args(sys.argv[1:])
-
-    if args.preflight:
-        logger.info("Đang kiểm tra kết nối Source (SQL Server) và Target (PostgreSQL)...")
-        try:
-            test_connections()
-            if args.init_schema:
-                logger.info("Đang khởi tạo trước schema Bronze và metadata (--init-schema)...")
-                tgt_engine = get_target_engine()
-                init_bronze_schema(tgt_engine, target_schema=TGT_DB_SCHEMA)
-                init_checkpoint_manager(tgt_engine)
-                init_monitoring_schema(tgt_engine)
-                get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA)
-            logger.info("Kết nối Source và Target Database đều sẵn sàng!")
-            return
-        except Exception as exc:
-            err_msg = f"Lỗi kết nối Database khi preflight check: {exc}"
-            logger.error(err_msg)
-            send_alert_webhook(err_msg)
-            sys.exit(1)
-        finally:
-            try:
-                get_source_engine().dispose()
-            except Exception:
-                pass
-            try:
-                get_target_engine().dispose()
-            except Exception:
-                pass
-
-    elif args.preflight_source:
-        logger.info("Đang kiểm tra kết nối Source Database (SQL Server)...")
-        try:
-            test_source_connection()
-            logger.info("Kết nối Source Database (SQL Server) sẵn sàng!")
-            return
-        except Exception as exc:
-            err_msg = f"Lỗi kết nối Source Database (SQL Server): {exc}"
-            logger.error(err_msg)
-            send_alert_webhook(err_msg)
-            sys.exit(1)
-        finally:
-            try:
-                get_source_engine().dispose()
-            except Exception:
-                pass
-
-    elif args.preflight_target:
-        logger.info("Đang kiểm tra kết nối Target Database (PostgreSQL)...")
-        try:
-            test_target_connection()
-            logger.info("Kết nối Target Database (PostgreSQL) sẵn sàng!")
-            return
-        except Exception as exc:
-            err_msg = f"Lỗi kết nối Target Database (PostgreSQL): {exc}"
-            logger.error(err_msg)
-            send_alert_webhook(err_msg)
-            sys.exit(1)
-        finally:
-            try:
-                get_target_engine().dispose()
-            except Exception:
-                pass
-
-    elif args.init_schema:
-        logger.info("Đang khởi tạo độc lập schema Bronze và metadata (--init-schema)...")
-        tgt_engine = None
-        try:
-            tgt_engine = get_target_engine()
-            init_bronze_schema(tgt_engine, target_schema=TGT_DB_SCHEMA)
-            init_checkpoint_manager(tgt_engine)
-            init_monitoring_schema(tgt_engine)
-            get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA)
-            logger.info("Khởi tạo schema Bronze và metadata hoàn tất!")
-            return
-        except Exception as exc:
-            err_msg = f"Lỗi khởi tạo schema Bronze (--init-schema): {exc}"
-            logger.error(err_msg)
-            send_alert_webhook(err_msg)
-            sys.exit(1)
-        finally:
-            if tgt_engine is not None:
-                try:
-                    tgt_engine.dispose()
-                except Exception:
-                    pass
-
-    elif args.validate_only:
-        expected_tables = (
-            [t for t in target_tables if t in REQUIRED_TABLES] if target_tables is not None else REQUIRED_TABLES
-        )
-        scope_label = "toàn bộ 7 bảng" if target_tables is None else target_tables
-        logger.info(f"Đang chạy đối chiếu tầng Bronze với baseline ({scope_label})...")
-        tgt_engine = None
-        try:
-            tgt_engine = get_target_engine()
-            if args.run_id:
-                source_baseline, pipeline_stats = _load_validation_snapshots(args.run_id, expected_tables)
-            else:
-                test_connections()
-                active_checkpoints = get_active_checkpoints(tgt_engine)
-                in_progress_tables = {
-                    name for name, cp in active_checkpoints.items() if cp.get("status") == "IN_PROGRESS"
-                }
-                watermark_states = get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA)
-                source_baseline = measure_source_baseline(
-                    watermark_states=watermark_states,
-                    batch_time=datetime.now(timezone.utc),
-                    in_progress_tables=in_progress_tables,
-                    target_tables=target_tables,
-                )
-                pipeline_stats = {}
-
-            validate_staging_against_baseline(
-                source_baseline=source_baseline,
-                pipeline_stats=pipeline_stats,
-                tgt_schema=TGT_DB_SCHEMA,
+def _run_monitoring_cli(args):
+    def _action():
+        tgt_engine = get_target_engine()
+        if args.collect_errors:
+            collect_dbt_errors(
+                target_dirs=args.target_dir,
+                run_id=args.run_id,
+                layer=args.layer,
                 tgt_engine=tgt_engine,
             )
-            logger.info("Đối chiếu tầng Bronze hoàn tất!")
-            return
-        except Exception as exc:
-            err_msg = f"Lỗi đối chiếu tầng Bronze (--validate-only): {exc}"
-            logger.error(err_msg)
-            send_alert_webhook(err_msg)
-            sys.exit(1)
-        finally:
-            if not args.run_id:
-                try:
-                    get_source_engine().dispose()
-                except Exception:
-                    pass
-            if tgt_engine is not None:
-                try:
-                    tgt_engine.dispose()
-                except Exception:
-                    pass
+        if args.quality_gate:
+            evaluate_quality_gate(
+                run_id=args.run_id,
+                layer=args.layer,
+                target_dirs=args.target_dir,
+                tgt_engine=tgt_engine,
+            )
 
+    _run_cli_action(
+        "Lỗi tại monitoring collector/quality gate",
+        _action,
+        dispose_target=True,
+        alert_on_error=False,
+    )
+
+
+def _run_validate_only(args, target_tables):
+    expected_tables = (
+        [t for t in target_tables if t in REQUIRED_TABLES] if target_tables is not None else REQUIRED_TABLES
+    )
+    scope_label = "toàn bộ 7 bảng" if target_tables is None else target_tables
+
+    def _action():
+        logger.info(f"Đang chạy đối chiếu tầng Bronze với baseline ({scope_label})...")
+        tgt_engine = get_target_engine()
+        if args.run_id:
+            source_baseline, pipeline_stats = _load_validation_snapshots(args.run_id, expected_tables)
+        else:
+            test_connections()
+            active_checkpoints = get_active_checkpoints(tgt_engine)
+            in_progress_tables = {
+                name for name, cp in active_checkpoints.items() if cp.get("status") == "IN_PROGRESS"
+            }
+            watermark_states = get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA)
+            source_baseline = measure_source_baseline(
+                watermark_states=watermark_states,
+                batch_time=datetime.now(timezone.utc),
+                in_progress_tables=in_progress_tables,
+                target_tables=target_tables,
+            )
+            pipeline_stats = {}
+
+        validate_staging_against_baseline(
+            source_baseline=source_baseline,
+            pipeline_stats=pipeline_stats,
+            tgt_schema=TGT_DB_SCHEMA,
+            tgt_engine=tgt_engine,
+        )
+        logger.info("Đối chiếu tầng Bronze hoàn tất!")
+
+    _run_cli_action(
+        "Lỗi đối chiếu tầng Bronze (--validate-only)",
+        _action,
+        dispose_source=not args.run_id,
+        dispose_target=True,
+    )
+
+
+def _run_bronze_pipeline(args, target_tables):
     pipeline_start = time.time()
     batch_time = datetime.now(timezone.utc)
     batch_id = batch_time.strftime("%Y%m%d_%H%M%S")
     pipeline_stats = {}
 
     target_schema = TGT_DB_SCHEMA
-    tgt_engine = None
     sequential_mode = args.sequential or ETL_MAX_WORKERS <= 1
     expected_tables = (
         [t for t in target_tables if t in REQUIRED_TABLES] if target_tables is not None else REQUIRED_TABLES
@@ -392,7 +341,6 @@ def main():
             )
 
         watermark_states = get_watermark_states(tgt_engine, tgt_schema=target_schema)
-
         source_baseline = measure_source_baseline(
             watermark_states=watermark_states,
             batch_time=batch_time,
@@ -400,52 +348,31 @@ def main():
             target_tables=target_tables,
         )
 
-        if sequential_mode:
-            for logical_name, actual_name, rule, chunk_stream in extract_from_sqlserver(
-                batch_time=batch_time,
-                watermark_states=watermark_states,
-                source_baseline=source_baseline,
-                in_progress_tables=in_progress_tables,
-                target_tables=target_tables,
-            ):
-                pipeline_stats[logical_name] = load_single_table(
-                    logical_name, actual_name, rule, chunk_stream, tgt_engine, tgt_schema=target_schema
-                )
-        elif len(source_baseline) <= 1:
-            for logical_name, base_info in source_baseline.items():
-                _, stat = _process_single_table_worker(
-                    logical_name,
-                    base_info,
-                    EXTRACT_PIPELINE_RULES.get(logical_name, {}),
-                    watermark_states,
-                    batch_time,
-                    batch_id,
-                    src_engine,
-                    tgt_engine,
-                    target_schema,
-                    in_progress_tables,
-                )
+        worker_args = [
+            (
+                logical_name,
+                base_info,
+                EXTRACT_PIPELINE_RULES.get(logical_name, {}),
+                watermark_states,
+                batch_time,
+                batch_id,
+                src_engine,
+                tgt_engine,
+                target_schema,
+                in_progress_tables,
+            )
+            for logical_name, base_info in source_baseline.items()
+        ]
+
+        if sequential_mode or len(worker_args) <= 1:
+            for w_args in worker_args:
+                logical_name, stat = _process_single_table_worker(*w_args)
                 if stat is not None:
                     pipeline_stats[logical_name] = stat
         else:
             logger.info(f"Kích hoạt trích xuất & nạp song song ({ETL_MAX_WORKERS} workers)...")
-            with ThreadPoolExecutor(max_workers=min(ETL_MAX_WORKERS, len(source_baseline))) as executor:
-                futures = [
-                    executor.submit(
-                        _process_single_table_worker,
-                        logical_name,
-                        base_info,
-                        EXTRACT_PIPELINE_RULES.get(logical_name, {}),
-                        watermark_states,
-                        batch_time,
-                        batch_id,
-                        src_engine,
-                        tgt_engine,
-                        target_schema,
-                        in_progress_tables,
-                    )
-                    for logical_name, base_info in source_baseline.items()
-                ]
+            with ThreadPoolExecutor(max_workers=min(ETL_MAX_WORKERS, len(worker_args))) as executor:
+                futures = [executor.submit(_process_single_table_worker, *w_args) for w_args in worker_args]
                 for future in as_completed(futures):
                     logical_name, stat = future.result()
                     if stat is not None:
@@ -465,7 +392,6 @@ def main():
             )
 
         mark_all_checkpoints_completed(tgt_engine, pipeline_stats=pipeline_stats, batch_id=batch_id)
-
         save_pipeline_run_history(
             tgt_engine=tgt_engine,
             tgt_schema=target_schema,
@@ -500,22 +426,66 @@ def main():
         err_msg = f"PIPELINE THẤT BẠI SAU {total_elapsed:.2f}s (Batch {batch_id}): {exc}"
         logger.error(err_msg)
         send_alert_webhook(err_msg)
-
         logger.warning(
             f"Dữ liệu các chunk đã commit được bảo toàn trong '{target_schema}'. "
             f"Checkpoint được lưu trong metadata, hệ thống sẽ tự động khôi phục ở lần chạy sau!"
         )
         sys.exit(1)
     finally:
-        try:
-            get_source_engine().dispose()
-        except Exception:
-            pass
-        if tgt_engine is not None:
-            try:
-                tgt_engine.dispose()
-            except Exception:
-                pass
+        dispose_engines(source=True, target=True)
+
+
+def main():
+    args, target_tables = _parse_cli_args(sys.argv[1:])
+
+    if args.collect_errors or args.quality_gate:
+        _run_monitoring_cli(args)
+        return
+
+    if args.preflight:
+        def _preflight():
+            logger.info("Đang kiểm tra kết nối Source (SQL Server) và Target (PostgreSQL)...")
+            test_connections()
+            if args.init_schema:
+                logger.info("Đang khởi tạo trước schema Bronze và metadata (--init-schema)...")
+                _init_all_schemas(get_target_engine())
+            logger.info("Kết nối Source và Target Database đều sẵn sàng!")
+
+        _run_cli_action("Lỗi kết nối Database khi preflight check", _preflight, dispose_source=True, dispose_target=True)
+        return
+
+    if args.preflight_source:
+        def _preflight_source():
+            logger.info("Đang kiểm tra kết nối Source Database (SQL Server)...")
+            test_source_connection()
+            logger.info("Kết nối Source Database (SQL Server) sẵn sàng!")
+
+        _run_cli_action("Lỗi kết nối Source Database (SQL Server)", _preflight_source, dispose_source=True)
+        return
+
+    if args.preflight_target:
+        def _preflight_target():
+            logger.info("Đang kiểm tra kết nối Target Database (PostgreSQL)...")
+            test_target_connection()
+            logger.info("Kết nối Target Database (PostgreSQL) sẵn sàng!")
+
+        _run_cli_action("Lỗi kết nối Target Database (PostgreSQL)", _preflight_target, dispose_target=True)
+        return
+
+    if args.init_schema:
+        def _init_only():
+            logger.info("Đang khởi tạo độc lập schema Bronze và metadata (--init-schema)...")
+            _init_all_schemas(get_target_engine())
+            logger.info("Khởi tạo schema Bronze và metadata hoàn tất!")
+
+        _run_cli_action("Lỗi khởi tạo schema Bronze (--init-schema)", _init_only, dispose_target=True)
+        return
+
+    if args.validate_only:
+        _run_validate_only(args, target_tables)
+        return
+
+    _run_bronze_pipeline(args, target_tables)
 
 
 if __name__ == "__main__":
