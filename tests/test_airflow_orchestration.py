@@ -1,5 +1,6 @@
 import ast
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -326,6 +327,21 @@ class TestAirflowOrchestration(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 main.main()
             self.assertEqual(ctx.exception.code, 2)
+
+    def test_main_imports_cleanly_without_pandas_for_lightweight_ci(self):
+        project_root = Path(__file__).resolve().parents[1]
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; sys.modules['pandas'] = None; import main; main._parse_cli_args(['--collect-errors', '--layer', 'bronze', '--run-id', 'ci_1', '--target-dir', '/tmp/t'])",
+            ],
+            cwd=project_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"main.py không được phụ thuộc pandas lúc import: {proc.stderr}")
 
     def test_main_skip_validate_and_validate_only_roundtrip(self):
         import main

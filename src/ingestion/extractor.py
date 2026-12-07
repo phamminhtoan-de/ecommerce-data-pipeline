@@ -2,7 +2,6 @@ from datetime import datetime, timedelta, timezone
 import time
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import pandas as pd
 from sqlalchemy import text
 
 from src.config.settings import SRC_DB_TIMEZONE
@@ -176,6 +175,8 @@ def extract_table(
     if not query_str:
         logger.warning(f"Bỏ qua trích xuất bảng '{logical_name}' (không có câu truy vấn).")
         return
+
+    import pandas as pd
 
     query = text(query_str)
     total_rows = 0

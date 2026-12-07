@@ -2,7 +2,6 @@ import csv
 import io
 import time
 
-import pandas as pd
 from sqlalchemy import text
 
 from src.config.settings import TGT_DB_SCHEMA
@@ -99,6 +98,8 @@ def stream_load_table_to_postgres(
                         f"({watermark_column} = {str(max_val)[:19]}) sau khi nạp Full Refresh."
                     )
         return total_rows
+
+    import pandas as pd
 
     batch_idx = 0
     last_checkpoint_wm = None
