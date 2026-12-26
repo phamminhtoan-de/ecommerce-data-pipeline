@@ -56,15 +56,21 @@ sources:
 
       - name: olist_orders_dataset
         description: "Bảng dữ liệu đơn hàng thô"
+        tests:
+          - unique_combination:
+              arguments:
+                combination_of_columns: [order_id, _batch_id]
+              config:
+                severity: warn
         columns:
           - name: order_id
             tests:
               - not_null:
                   config:
                     severity: warn
-              - unique:
-                  config:
-                    severity: warn
+          - name: _batch_id
+            tests:
+              - not_null
           - name: _extracted_at
             tests:
               - not_null
