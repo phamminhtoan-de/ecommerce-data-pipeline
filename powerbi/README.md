@@ -1,0 +1,34 @@
+# Sales & delivery
+
+## Open the populated demo
+
+Download [**Olist.pbix**](demo/Olist.pbix) with **Download raw file** and open it in Power BI Desktop for Windows. The file includes 216 synthetic rows and has no warehouse connection. Clear the filters to reproduce the example in the [project README](../README.md).
+
+## Edit the project or connect PostgreSQL
+
+A fresh checkout excludes the local Power BI cache. If the cards show **(Blank)** or Desktop reports incomplete tables, use **Refresh now** in the banner or **Home → Refresh** once. Save after the first successful import.
+
+Open **Olist.pbip** with a current Power BI Desktop for Windows. Keep the Report and SemanticModel folders next to the project. Enable Power BI project and enhanced report format (PBIR) support if your Desktop release lists them under Preview features.
+
+1. Choose **Home → Refresh**. The default `UseDemo = true` loads 216 synthetic rows embedded in Power Query. The source card identifies demo mode. These figures are for testing interactions only.
+2. Filter by **State** and **Payment** or select a chart mark to cross-filter the other visuals.
+3. To load the warehouse, first build the dbt marts. Under **Transform data → Edit parameters**, set `ServerName` (default `localhost:5432`) and `DatabaseName` (default `olist_dwh`), then set `UseDemo` to false. Apply and refresh. Supply read-only PostgreSQL credentials through Desktop and review the native SQL prompt.
+4. Check the source card and totals before sharing. To distribute a single file, save a copy as PBIX in Desktop. Keep caches, credentials and imported warehouse data out of Git.
+
+## Reading the report
+
+Revenue includes item prices and freight for delivered orders with a known purchase date. Late rate divides late orders by all delivered orders. Each order is assigned to its largest payment method. Rates and order values use weighted totals.
+
+## Warehouse query
+
+```sql
+select to_char(d.full_date, 'YYYY-MM') as "Month", l.state_code as "State",
+       f.payment_type as "Payment", count(*) as "OrderCount",
+       sum(f.total_order_amount)::float8 as "Gross",
+       count(*) filter (where f.delivery_status = 'Late') as "LateCount"
+from gold.fact_orders f
+join gold.dim_date d on d.date_key = f.purchase_date_key
+join gold.dim_location l on l.location_key = f.shipping_location_key
+where f.order_status = 'delivered' and d.full_date is not null
+group by 1, 2, 3
+```

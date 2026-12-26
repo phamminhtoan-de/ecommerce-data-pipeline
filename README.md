@@ -12,6 +12,8 @@
 
 ---
 
+**[Power BI · Sales & delivery](powerbi/README.md)** — [Download the populated demo](powerbi/demo/Olist.pbix) or open the editable project to connect PostgreSQL.
+
 ## 1. Overview
 
 - **Project overview:**
@@ -422,7 +424,7 @@ ORDER BY d.year, d.month;
 
 - **Decouple `Extract` and `Load` via a Landing Zone (Parquet / MinIO / S3):** Persist intermediate chunks as Parquet in object storage so PostgreSQL loads can retry independently without re-querying SQL Server.
 - **Per-table end-to-end lineage:** Let smaller tables (`sellers`, `products`) advance from `bronze_<table>` -> `silver_stg_<table>` immediately without waiting on large tables (`order_items`).
-- **BI Dashboards & dbt Docs Hosting:** Connect the `gold` schema directly to Metabase, Apache Superset, or Power BI and publish `dbt docs generate` artifacts automatically.
+- **Reporting and documentation:** Schedule refreshes for the [Power BI report](powerbi/README.md) and publish dbt docs automatically.
 - **Expanded CI/CD:** Add a SQL Server container to CI to test live ODBC extraction end-to-end in GitHub Actions.
 
 ---
