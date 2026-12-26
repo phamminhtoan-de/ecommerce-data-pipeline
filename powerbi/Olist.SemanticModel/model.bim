@@ -334,6 +334,12 @@
             "expression": "DIVIDE ( SUM ( 'Insights'[LateCount] ), [Delivered orders] )",
             "formatString": "0.0%",
             "lineageTag": "7d890c41-5908-5dc2-a974-dd595be3cfb9"
+          },
+          {
+            "name": "BRL per order",
+            "expression": "DIVIDE ( [Revenue BRL], [Delivered orders] )",
+            "formatString": "#,0.00",
+            "lineageTag": "88393ce4-a80b-5c1b-a9b8-df0f38f09280"
           }
         ]
       }
