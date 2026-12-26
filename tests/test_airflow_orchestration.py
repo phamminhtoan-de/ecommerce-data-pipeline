@@ -121,7 +121,7 @@ class TestAirflowOrchestration(unittest.TestCase):
             "dbt_gold >> [dbt_test_gold_schema, dbt_test_business_rules]",
             "[dbt_test_gold_schema, dbt_test_business_rules] >> collect_gold_errors",
             'silver["dbt_deps"] >> [bronze["dbt_test_bronze_source"], bronze["dbt_source_freshness"]]',
-            '[bronze["validate_bronze"], bronze["bronze_quality_gate"]] >> silver["dbt_silver"]',
+            '[bronze["validate_bronze"], bronze["bronze_quality_gate"], bronze["dbt_source_freshness"]] >> silver["dbt_silver"]',
             'silver["dbt_snapshot"] >> gold["dbt_gold"]',
         ):
             self.assertIn(dep_edge, compact)

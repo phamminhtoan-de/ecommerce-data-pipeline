@@ -342,5 +342,5 @@ with DAG(
     gold = _build_gold_stage()
 
     silver["dbt_deps"] >> [bronze["dbt_test_bronze_source"], bronze["dbt_source_freshness"]]
-    [bronze["validate_bronze"], bronze["bronze_quality_gate"]] >> silver["dbt_silver"]
+    [bronze["validate_bronze"], bronze["bronze_quality_gate"], bronze["dbt_source_freshness"]] >> silver["dbt_silver"]
     silver["dbt_snapshot"] >> gold["dbt_gold"]
