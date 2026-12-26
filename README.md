@@ -14,6 +14,27 @@
 
 **[Power BI · Sales & delivery](powerbi/README.md)** — [Download the populated demo](powerbi/demo/Olist.pbix) or open the editable project to connect PostgreSQL.
 
+**What share of delivered orders arrived late?** The unfiltered Power BI demo uses 216 synthetic rows from the embedded `Insights` table. Sample checked on 2026-12-26.
+
+| Delivered orders | Late rate | Revenue BRL | BRL per order |
+| ---: | ---: | ---: | ---: |
+| 9,000 | 7.4% | 1,271,834 | 141.31 |
+
+<details>
+<summary>Reproduce the result in DAX Query View</summary>
+
+```dax
+EVALUATE
+ROW (
+    "Delivered orders", [Delivered orders],
+    "Late rate", [Late rate],
+    "Revenue BRL", [Revenue BRL],
+    "BRL per order", [BRL per order]
+)
+```
+
+</details>
+
 ## 1. Overview
 
 - **Project overview:**
