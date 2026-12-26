@@ -108,13 +108,13 @@ Source data is extracted from a **SQL Server OLTP (`E_commerce`)** database popu
 
 | Source Table (SQL Server) | Load Strategy | Target Bronze Table | Notes |
 |---------------------------|---------------|---------------------|-------|
-| `orders` | `lookback_window` (60 days) | `bronze.orders` | Captures order status changes across a 60-day lookback |
-| `order_reviews` | `lookback_window` (3 days) | `bronze.order_reviews` | Captures updated review scores and comments |
-| `customers` | `full` reload | `bronze.customers` | Full reload of customer records |
-| `order_items` | `full` reload | `bronze.order_items` | Full reload of order line items |
-| `order_payments` | `full` reload | `bronze.order_payments` | Full reload of payment records |
-| `products` | `full` reload | `bronze.products` | Full reload of the product catalog |
-| `sellers` | `full` reload | `bronze.sellers` | Full reload of seller records |
+| `orders` | `lookback_window` (60 days) | `bronze.olist_orders_dataset` | Captures order status changes across a 60-day lookback |
+| `order_reviews` | `lookback_window` (3 days) | `bronze.olist_order_reviews_dataset` | Captures updated review scores and comments |
+| `customers` | `full` reload | `bronze.olist_customers_dataset` | Full reload of customer records |
+| `order_items` | `full` reload | `bronze.olist_order_items_dataset` | Full reload of order line items |
+| `order_payments` | `full` reload | `bronze.olist_order_payments_dataset` | Full reload of payment records |
+| `products` | `full` reload | `bronze.olist_products_dataset` | Full reload of the product catalog |
+| `sellers` | `full` reload | `bronze.olist_sellers_dataset` | Full reload of seller records |
 
 Every Bronze table adds two audit columns (`_extracted_at`, `_batch_id`) and updates checkpoints/watermarks within ACID transactions.
 
