@@ -168,7 +168,7 @@ ecommerce-data-pipeline/
 │   ├── profiles.yml                  # PostgreSQL target config (threads: 4, connect_timeout: 60)
 │   ├── macros/                       # generate_schema_name.sql, full_row_tests.sql (incl. unique_combination)
 │   ├── snapshots/snp_sellers.sql     # SCD Type 2 snapshot tracking seller location changes
-│   ├── models/staging/               # sources.yml, schema.yml & 7 stg_* models (dedup + incremental merge)
+│   ├── models/staging/               # sources.yml, schema.yml & 7 stg_* models (6 merges and 1 full table)
 │   ├── models/marts/                 # schema.yml, 5 Dimensions & 2 Facts (fact_orders, fact_sales)
 │   └── tests/                        # 6 singular tests enforcing Gold business rules
 │
@@ -188,7 +188,7 @@ ecommerce-data-pipeline/
 - Appends `_extracted_at` and `_batch_id` audit columns and updates checkpoints/watermarks transactionally.
 
 ### 6.2. Silver Layer & Snapshot (`silver`)
-- 7 `stg_*` models run `materialized='incremental'` with `incremental_strategy='merge'`, `unique_key`, and a unique index.
+- Six `stg_*` models run `materialized='incremental'` with `incremental_strategy='merge'`, `unique_key`, and a unique index. `stg_sellers` mirrors the full Bronze table so snapshot hard deletes close missing sellers. Locations include historical seller addresses.
 - Deduplicates rows using `ROW_NUMBER() OVER (PARTITION BY pk ORDER BY _extracted_at DESC)`, casts types, and normalizes strings (`lower(trim(...))`).
 - Snapshot [snp_sellers.sql](dbt_transform/snapshots/snp_sellers.sql) tracks historical seller location changes using the `check` strategy (SCD Type 2).
 
@@ -206,7 +206,7 @@ The PostgreSQL warehouse (`olist_dwh`) is organized into **6 schemas**:
 |--------|------|-------------|
 | `bronze` | Append-only raw data & ingestion history | 7 raw source tables, `_etl_watermarks`, `_etl_run_history` |
 | `etl_metadata` | Crash-recovery checkpoints | `_pipeline_checkpoints`, `_pipeline_chunk_checkpoints` |
-| `silver` | Cleaned & deduplicated staging layer | 7 `stg_*` models (`incremental merge`) + `snp_sellers` snapshot (SCD Type 2) |
+| `silver` | Cleaned & deduplicated staging layer | 6 incremental models and a rebuilt `stg_sellers` + `snp_sellers` snapshot (SCD Type 2) |
 | `gold` | BI-ready Kimball Star Schema | 5 Dimensions (`dim_date`, `dim_location`, `dim_product`, `dim_customer` SCD2, `dim_seller` SCD2) & 2 Facts (`fact_orders`, `fact_sales`) |
 | `test_failures` | Full failing rows from dbt tests | Auto-created via `+store_failures: true` |
 | `monitoring` | Centralized data quality failure table | `monitoring.error_records` (with `row_data JSONB`) |
