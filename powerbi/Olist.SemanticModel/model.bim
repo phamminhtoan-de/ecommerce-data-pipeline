@@ -322,6 +322,12 @@
             "expression": "SUM ( 'Insights'[Gross] )",
             "formatString": "#,0",
             "lineageTag": "57d83ef1-fc3c-5084-91db-18b7a0317505"
+          },
+          {
+            "name": "Delivered orders",
+            "expression": "SUM ( 'Insights'[OrderCount] )",
+            "formatString": "#,0",
+            "lineageTag": "1a7470b0-a1ba-589a-bb7a-15c0270b7d91"
           }
         ]
       }
