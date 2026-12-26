@@ -218,6 +218,8 @@ The PostgreSQL warehouse (`olist_dwh`) is organized into **6 schemas**:
 
 ## 8. Data Quality & Testing
 
+Order IDs can repeat across extracts. Bronze checks uniqueness within each batch, and Silver checks the deduplicated ID. Test artifacts are isolated by Airflow run. Both the collector and gate require matching dbt invocation IDs in `manifest.json` and `run_results.json`. Missing, skipped or empty test results block progression. Source freshness must succeed before the Silver tasks run.
+
 The pipeline enforces a 4-tier quality framework paired with automated Python tests:
 
 | Test Tier | Mechanism / Selector | Validation Scope | Configuration |
