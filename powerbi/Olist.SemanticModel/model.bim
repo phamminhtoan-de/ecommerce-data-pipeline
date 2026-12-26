@@ -340,6 +340,11 @@
             "expression": "DIVIDE ( [Revenue BRL], [Delivered orders] )",
             "formatString": "#,0.00",
             "lineageTag": "88393ce4-a80b-5c1b-a9b8-df0f38f09280"
+          },
+          {
+            "name": "Data source",
+            "expression": "CALCULATE ( SELECTEDVALUE ( 'Insights'[Origin], \"No rows · Refresh\" ), REMOVEFILTERS ( 'Insights' ) )",
+            "lineageTag": "d31f2a68-5372-5064-bb75-6c120e1706be"
           }
         ]
       }
