@@ -37,6 +37,18 @@ def check_sellers(cur):
         cur.execute("delete from bronze.olist_sellers_dataset where seller_id in (%s, %s)", (a, b))
 
 
+def check_order_batches(cur):
+    order_id = uuid4().hex
+    try:
+        cur.execute("""
+            insert into bronze.olist_orders_dataset(order_id,_extracted_at,_batch_id)
+            values (%s,'2025-01-01','run1'), (%s,'2025-01-02','run2')
+        """, (order_id, order_id))
+        dbt("test", "--select", "source:bronze.olist_orders_dataset", "--warn-error")
+    finally:
+        cur.execute("delete from bronze.olist_orders_dataset where order_id = %s", (order_id,))
+
+
 if __name__ == "__main__":
     if os.environ.get("GITHUB_ACTIONS") != "true" or os.environ["TGT_DB_HOST"] != "localhost":
         raise SystemExit("Only run on the local CI service")
@@ -48,3 +60,4 @@ if __name__ == "__main__":
         conn.autocommit = True
         with conn.cursor() as cursor:
             check_sellers(cursor)
+            check_order_batches(cursor)
