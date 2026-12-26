@@ -12,6 +12,8 @@
 
 ---
 
+**[Power BI · Sales & delivery](powerbi/README.md)** — Open `powerbi/Olist.pbip` and refresh with synthetic demo data or connect to PostgreSQL.
+
 ## 1. Overview
 
 - **Project overview:**
@@ -108,13 +110,13 @@ Source data is extracted from a **SQL Server OLTP (`E_commerce`)** database popu
 
 | Source Table (SQL Server) | Load Strategy | Target Bronze Table | Notes |
 |---------------------------|---------------|---------------------|-------|
-| `orders` | `lookback_window` (60 days) | `bronze.orders` | Captures order status changes across a 60-day lookback |
-| `order_reviews` | `lookback_window` (3 days) | `bronze.order_reviews` | Captures updated review scores and comments |
-| `customers` | `full` reload | `bronze.customers` | Full reload of customer records |
-| `order_items` | `full` reload | `bronze.order_items` | Full reload of order line items |
-| `order_payments` | `full` reload | `bronze.order_payments` | Full reload of payment records |
-| `products` | `full` reload | `bronze.products` | Full reload of the product catalog |
-| `sellers` | `full` reload | `bronze.sellers` | Full reload of seller records |
+| `orders` | `lookback_window` (60 days) | `bronze.olist_orders_dataset` | Captures order status changes across a 60-day lookback |
+| `order_reviews` | `lookback_window` (3 days) | `bronze.olist_order_reviews_dataset` | Captures updated review scores and comments |
+| `customers` | `full` reload | `bronze.olist_customers_dataset` | Full reload of customer records |
+| `order_items` | `full` reload | `bronze.olist_order_items_dataset` | Full reload of order line items |
+| `order_payments` | `full` reload | `bronze.olist_order_payments_dataset` | Full reload of payment records |
+| `products` | `full` reload | `bronze.olist_products_dataset` | Full reload of the product catalog |
+| `sellers` | `full` reload | `bronze.olist_sellers_dataset` | Full reload of seller records |
 
 Every Bronze table adds two audit columns (`_extracted_at`, `_batch_id`) and updates checkpoints/watermarks within ACID transactions.
 
@@ -168,7 +170,7 @@ ecommerce-data-pipeline/
 │   ├── profiles.yml                  # PostgreSQL target config (threads: 4, connect_timeout: 60)
 │   ├── macros/                       # generate_schema_name.sql, full_row_tests.sql (incl. unique_combination)
 │   ├── snapshots/snp_sellers.sql     # SCD Type 2 snapshot tracking seller location changes
-│   ├── models/staging/               # sources.yml, schema.yml & 7 stg_* models (dedup + incremental merge)
+│   ├── models/staging/               # sources.yml, schema.yml & 7 stg_* models (6 merges and 1 full table)
 │   ├── models/marts/                 # schema.yml, 5 Dimensions & 2 Facts (fact_orders, fact_sales)
 │   └── tests/                        # 6 singular tests enforcing Gold business rules
 │
@@ -188,7 +190,7 @@ ecommerce-data-pipeline/
 - Appends `_extracted_at` and `_batch_id` audit columns and updates checkpoints/watermarks transactionally.
 
 ### 6.2. Silver Layer & Snapshot (`silver`)
-- 7 `stg_*` models run `materialized='incremental'` with `incremental_strategy='merge'`, `unique_key`, and a unique index.
+- Six `stg_*` models run `materialized='incremental'` with `incremental_strategy='merge'`, `unique_key`, and a unique index. `stg_sellers` mirrors the full Bronze table so snapshot hard deletes close missing sellers. Locations include historical seller addresses.
 - Deduplicates rows using `ROW_NUMBER() OVER (PARTITION BY pk ORDER BY _extracted_at DESC)`, casts types, and normalizes strings (`lower(trim(...))`).
 - Snapshot [snp_sellers.sql](dbt_transform/snapshots/snp_sellers.sql) tracks historical seller location changes using the `check` strategy (SCD Type 2).
 
@@ -206,7 +208,7 @@ The PostgreSQL warehouse (`olist_dwh`) is organized into **6 schemas**:
 |--------|------|-------------|
 | `bronze` | Append-only raw data & ingestion history | 7 raw source tables, `_etl_watermarks`, `_etl_run_history` |
 | `etl_metadata` | Crash-recovery checkpoints | `_pipeline_checkpoints`, `_pipeline_chunk_checkpoints` |
-| `silver` | Cleaned & deduplicated staging layer | 7 `stg_*` models (`incremental merge`) + `snp_sellers` snapshot (SCD Type 2) |
+| `silver` | Cleaned & deduplicated staging layer | 6 incremental models and a rebuilt `stg_sellers` + `snp_sellers` snapshot (SCD Type 2) |
 | `gold` | BI-ready Kimball Star Schema | 5 Dimensions (`dim_date`, `dim_location`, `dim_product`, `dim_customer` SCD2, `dim_seller` SCD2) & 2 Facts (`fact_orders`, `fact_sales`) |
 | `test_failures` | Full failing rows from dbt tests | Auto-created via `+store_failures: true` |
 | `monitoring` | Centralized data quality failure table | `monitoring.error_records` (with `row_data JSONB`) |
@@ -217,6 +219,8 @@ The PostgreSQL warehouse (`olist_dwh`) is organized into **6 schemas**:
 ---
 
 ## 8. Data Quality & Testing
+
+Order IDs can repeat across extracts. Bronze checks uniqueness within each batch, and Silver checks the deduplicated ID. Test artifacts are isolated by Airflow run. Both the collector and gate require matching dbt invocation IDs in `manifest.json` and `run_results.json`. Missing, skipped or empty test results block progression. Source freshness must succeed before the Silver tasks run.
 
 The pipeline enforces a 4-tier quality framework paired with automated Python tests:
 
@@ -420,7 +424,7 @@ ORDER BY d.year, d.month;
 
 - **Decouple `Extract` and `Load` via a Landing Zone (Parquet / MinIO / S3):** Persist intermediate chunks as Parquet in object storage so PostgreSQL loads can retry independently without re-querying SQL Server.
 - **Per-table end-to-end lineage:** Let smaller tables (`sellers`, `products`) advance from `bronze_<table>` -> `silver_stg_<table>` immediately without waiting on large tables (`order_items`).
-- **BI Dashboards & dbt Docs Hosting:** Connect the `gold` schema directly to Metabase, Apache Superset, or Power BI and publish `dbt docs generate` artifacts automatically.
+- **Reporting and documentation:** Schedule refreshes for the [Power BI report](powerbi/README.md) and publish dbt docs automatically.
 - **Expanded CI/CD:** Add a SQL Server container to CI to test live ODBC extraction end-to-end in GitHub Actions.
 
 ---
