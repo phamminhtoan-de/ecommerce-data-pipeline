@@ -315,6 +315,14 @@
               ]
             }
           }
+        ],
+        "measures": [
+          {
+            "name": "Revenue BRL",
+            "expression": "SUM ( 'Insights'[Gross] )",
+            "formatString": "#,0",
+            "lineageTag": "57d83ef1-fc3c-5084-91db-18b7a0317505"
+          }
         ]
       }
     ],
