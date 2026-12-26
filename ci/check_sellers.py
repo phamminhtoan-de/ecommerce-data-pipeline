@@ -29,6 +29,8 @@ def check_sellers(cur):
         """, (b,))
         dbt("run", "--select", "stg_sellers")
         dbt("snapshot")
+        # Replay the same source state. No new SCD2 version should appear.
+        dbt("snapshot")
         dbt("run", "--select", "dim_location", "dim_seller")
         cur.execute("""
             select seller_id, is_current, city_name
