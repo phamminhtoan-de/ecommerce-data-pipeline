@@ -5,7 +5,26 @@
     "culture": "en-US",
     "defaultPowerBIDataSourceVersion": "powerBI_V3",
     "sourceQueryCulture": "en-US",
-    "expressions": [],
+    "expressions": [
+      {
+        "name": "UseDemo",
+        "kind": "m",
+        "expression": "true meta [IsParameterQuery=true, Type=\"Logical\", IsParameterQueryRequired=true]",
+        "lineageTag": "eaafea80-2abf-51b4-98b7-8d0c41de13b9"
+      },
+      {
+        "name": "ServerName",
+        "kind": "m",
+        "expression": "\"localhost:5432\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]",
+        "lineageTag": "0d4857ed-ac6b-56a6-9a3d-9c6e150ac36f"
+      },
+      {
+        "name": "DatabaseName",
+        "kind": "m",
+        "expression": "\"olist_dwh\" meta [IsParameterQuery=true, Type=\"Text\", IsParameterQueryRequired=true]",
+        "lineageTag": "74c801f5-34e5-5f07-82a2-83456bb455c0"
+      }
+    ],
     "tables": [
       {
         "name": "Insights",
@@ -70,7 +89,7 @@
               "type": "m",
               "expression": [
                 "let",
-                "    Data = #table(",
+                "    Data = if UseDemo then #table(",
                 "        {\"Month\", \"State\", \"Payment\", \"OrderCount\", \"Gross\", \"LateCount\"}, {",
                 "        {\"2018-01\", \"SP\", \"Card\", 104, 17996.21, 3},",
                 "        {\"2018-01\", \"SP\", \"Boleto\", 32, 5322.11, 1},",
@@ -288,9 +307,9 @@
                 "        {\"2018-12\", \"SC\", \"Card\", 56, 7842.38, 4},",
                 "        {\"2018-12\", \"SC\", \"Boleto\", 17, 2814.34, 3},",
                 "        {\"2018-12\", \"SC\", \"Voucher\", 9, 1158.23, 1}",
-                "    }),",
+                "    }) else PostgreSQL.Database(ServerName, DatabaseName, [Query=\"select to_char(d.full_date, 'YYYY-MM') as \"\"Month\"\", l.state_code as \"\"State\"\",#(lf)       f.payment_type as \"\"Payment\"\", count(*) as \"\"OrderCount\"\",#(lf)       sum(f.total_order_amount)::float8 as \"\"Gross\"\",#(lf)       count(*) filter (where f.delivery_status = 'Late') as \"\"LateCount\"\"#(lf)from gold.fact_orders f#(lf)join gold.dim_date d on d.date_key = f.purchase_date_key#(lf)join gold.dim_location l on l.location_key = f.shipping_location_key#(lf)where f.order_status = 'delivered' and d.full_date is not null#(lf)group by 1, 2, 3\"]),",
                 "    Typed = Table.TransformColumnTypes(Data, {{\"Month\", type text}, {\"State\", type text}, {\"Payment\", type text}, {\"OrderCount\", Int64.Type}, {\"Gross\", type number}, {\"LateCount\", Int64.Type}}),",
-                "    Result = Table.AddColumn(Typed, \"Origin\", each \"DEMO   /   Synthetic data\", type text)",
+                "    Result = Table.AddColumn(Typed, \"Origin\", each if UseDemo then \"DEMO   /   Synthetic data\" else \"GOLD   /   PostgreSQL\", type text)",
                 "in",
                 "    Result"
               ]
