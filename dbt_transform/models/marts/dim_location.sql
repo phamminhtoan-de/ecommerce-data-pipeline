@@ -10,7 +10,7 @@ with all_locations as (
     select 
         seller_city as city_name, 
         seller_state as state_code
-    from {{ ref('stg_sellers') }}
+    from {{ ref('snp_sellers') }}
     where seller_city is not null and seller_state is not null
 )
 

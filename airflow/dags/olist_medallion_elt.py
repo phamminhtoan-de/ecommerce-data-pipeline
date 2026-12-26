@@ -56,7 +56,8 @@ GOLD_BUSINESS_RULES = [
     "assert_sales_amounts_positive",
     "assert_valid_review_score",
 ]
-GOLD_RULE_TARGET_DIRS = " ".join(f"/tmp/dbt_test_{rule_name}" for rule_name in GOLD_BUSINESS_RULES)
+TEST_ROOT = "/tmp/olist/{{ run_id }}"
+GOLD_RULE_TARGET_DIRS = " ".join(f"{TEST_ROOT}/dbt_test_{rule_name}" for rule_name in GOLD_BUSINESS_RULES)
 
 
 def on_task_failure_alert(context):
@@ -171,7 +172,7 @@ def _build_bronze_stage():
     )
     dbt_test_bronze_source = BashOperator(
         task_id="dbt_test_bronze_source",
-        bash_command=f"{DBT_CLI} test --select source:* --target-path /tmp/dbt_test_bronze_source",
+        bash_command=f"{DBT_CLI} test --select source:* --target-path {TEST_ROOT}/dbt_test_bronze_source",
         cwd=DBT_PROJECT_DIR,
         retries=0,
     )
@@ -181,7 +182,7 @@ def _build_bronze_stage():
         cwd=DBT_PROJECT_DIR,
         retries=0,
     )
-    collect_bronze_errors, bronze_quality_gate = _build_error_gate("bronze", "/tmp/dbt_test_bronze_source")
+    collect_bronze_errors, bronze_quality_gate = _build_error_gate("bronze", f"{TEST_ROOT}/dbt_test_bronze_source")
 
     check_target_postgres >> init_bronze_schema
     [check_source_sqlserver, init_bronze_schema] >> extract_load_bronze
@@ -223,11 +224,11 @@ def _build_silver_stage():
 
     dbt_test_silver = BashOperator(
         task_id="dbt_test_silver",
-        bash_command=f"{DBT_CLI} test --select staging --exclude source:* --target-path /tmp/dbt_test_silver",
+        bash_command=f"{DBT_CLI} test --select staging --exclude source:* --target-path {TEST_ROOT}/dbt_test_silver",
         cwd=DBT_PROJECT_DIR,
         retries=0,
     )
-    collect_silver_errors, silver_quality_gate = _build_error_gate("silver", "/tmp/dbt_test_silver")
+    collect_silver_errors, silver_quality_gate = _build_error_gate("silver", f"{TEST_ROOT}/dbt_test_silver")
     dbt_snapshot = BashOperator(
         task_id="dbt_snapshot",
         bash_command=f"{DBT_CLI} snapshot",
@@ -280,7 +281,7 @@ def _build_gold_stage():
 
     dbt_test_gold_schema = BashOperator(
         task_id="dbt_test_gold_schema",
-        bash_command=f"{DBT_CLI} test --select marts,test_type:generic --target-path /tmp/dbt_test_gold_schema",
+        bash_command=f"{DBT_CLI} test --select marts,test_type:generic --target-path {TEST_ROOT}/dbt_test_gold_schema",
         cwd=DBT_PROJECT_DIR,
         retries=0,
     )
@@ -292,13 +293,13 @@ def _build_gold_stage():
         for rule_name in GOLD_BUSINESS_RULES:
             BashOperator(
                 task_id=f"rule_{rule_name}",
-                bash_command=f"{DBT_CLI} test --select {rule_name} --target-path /tmp/dbt_test_{rule_name}",
+                bash_command=f"{DBT_CLI} test --select {rule_name} --target-path {TEST_ROOT}/dbt_test_{rule_name}",
                 cwd=DBT_PROJECT_DIR,
                 retries=0,
             )
 
     collect_gold_errors, gold_quality_gate = _build_error_gate(
-        "gold", f"/tmp/dbt_test_gold_schema {GOLD_RULE_TARGET_DIRS}"
+        "gold", f"{TEST_ROOT}/dbt_test_gold_schema {GOLD_RULE_TARGET_DIRS}"
     )
 
     dbt_gold >> [dbt_test_gold_schema, dbt_test_business_rules]
@@ -341,5 +342,5 @@ with DAG(
     gold = _build_gold_stage()
 
     silver["dbt_deps"] >> [bronze["dbt_test_bronze_source"], bronze["dbt_source_freshness"]]
-    [bronze["validate_bronze"], bronze["bronze_quality_gate"]] >> silver["dbt_silver"]
+    [bronze["validate_bronze"], bronze["bronze_quality_gate"], bronze["dbt_source_freshness"]] >> silver["dbt_silver"]
     silver["dbt_snapshot"] >> gold["dbt_gold"]

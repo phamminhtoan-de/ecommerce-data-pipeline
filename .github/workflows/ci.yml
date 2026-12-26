@@ -135,6 +135,9 @@ jobs:
           (cd dbt_transform && dbt test --select test_type:singular --target-path /tmp/dbt_test_business_rules)
           python main.py --collect-errors --quality-gate --layer gold --run-id "$RUN_ID" --target-dir /tmp/dbt_test_gold_schema /tmp/dbt_test_business_rules
 
+      - name: Check seller deletions and cross-batch order IDs
+        run: python ci/check_sellers.py
+
   docker-build:
     name: Docker Container Image Build
     runs-on: ubuntu-latest

@@ -370,6 +370,7 @@ class TestPostgresLiveIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             target_dir = Path(tmp_dir)
             manifest = {
+                "metadata": {"invocation_id": "dbt-test"},
                 "nodes": {
                     "test.dbt_transform.source_unique_customers": {
                         "name": "source_unique_customers",
@@ -394,6 +395,7 @@ class TestPostgresLiveIntegration(unittest.TestCase):
 
             # Test Bronze warn collection -> Quality Gate should PASS
             bronze_run_results = {
+                "metadata": {"invocation_id": "dbt-test"},
                 "results": [
                     {
                         "unique_id": "test.dbt_transform.source_unique_customers",
@@ -427,6 +429,7 @@ class TestPostgresLiveIntegration(unittest.TestCase):
 
             # Test Silver fail collection -> Quality Gate should FAIL and preserve 2 JSONB rows
             silver_run_results = {
+                "metadata": {"invocation_id": "dbt-test"},
                 "results": [
                     {
                         "unique_id": "test.dbt_transform.not_null_stg_orders",
