@@ -1,5 +1,7 @@
 # Olist E-Commerce Enterprise Medallion Data Pipeline
 
+> Hệ thống Data Engineering đầu-cuối trích xuất dữ liệu thương mại điện tử Olist từ SQL Server (OLTP) sang PostgreSQL Data Warehouse theo kiến trúc Medallion (Bronze → Silver → Gold) với dbt Core và Apache Airflow 3.1.
+
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB.svg?style=flat&logo=python&logoColor=white)](https://www.python.org/)
 [![Airflow](https://img.shields.io/badge/Apache_Airflow-3.1-017CEE.svg?style=flat&logo=apacheairflow&logoColor=white)](https://airflow.apache.org/)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1.svg?style=flat&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
@@ -10,7 +12,7 @@
 
 ---
 
-## 1. Introduction
+## 1. Tổng quan (Overview)
 
 - **Project overview**:
   Hệ thống Data Engineering xây dựng theo kiến trúc **Medallion Architecture (`Bronze` -> `Silver` -> `Gold`)**, trích xuất dữ liệu thương mại điện tử Olist từ **Microsoft SQL Server (OLTP)**, nạp trực tiếp vào **PostgreSQL Data Warehouse** theo cơ chế **Bronze Append-Only**, làm sạch/khử trùng lặp tại tầng **Silver**, và mô hình hóa **Kimball Star Schema** tại tầng **Gold** bằng **dbt Core** dưới sự điều phối tự động của **Apache Airflow 3.1**.
@@ -23,16 +25,16 @@
 
 ---
 
-## 2. Architecture
+## 2. Kiến trúc hệ thống (Architecture)
 
-### System architecture
+### Kiến trúc vận hành (System Architecture)
 Hệ thống phân tách thành 4 lớp vận hành chính:
 1. **Upstream OLTP (Windows Host)**: SQL Server (`READ COMMITTED`, cấu hình múi giờ nguồn `SRC_DB_TIMEZONE`).
 2. **Orchestration Layer (Docker Compose - Apache Airflow 3.1 `LocalExecutor`)**: Gồm 4 container chạy nền (`airflow_metadb`, `airflow-apiserver`, `airflow-scheduler`, `airflow-dag-processor`) và 1 container khởi tạo (`airflow-init`), kết nối về DB trên máy host qua `host.docker.internal`.
 3. **Ingestion Engine (`/opt/etl_venv` / `.venv`)**: Kiểm tra kết nối tách biệt Source/Target, đối chiếu Schema Contract, stream từng chunk qua `psycopg2` `COPY`, ghi checkpoint nguyên tử và đồng bộ cột mới (`ALTER TABLE ADD COLUMN`).
-4. **PostgreSQL Data Warehouse & dbt Core**: Chứa các schema `bronze` (dữ liệu thô + `_etl_watermarks`, `_etl_run_history`), `etl_metadata` (`_pipeline_checkpoints`, `_pipeline_chunk_checkpoints`), `silver` (bảng làm sạch + `snp_sellers`), `gold` (Star Schema), và `test_failures` (lưu bản ghi vi phạm dbt test).
+4. **PostgreSQL Data Warehouse & dbt Core**: Chứa các schema `bronze` (dữ liệu thô + `_etl_watermarks`, `_etl_run_history`), `etl_metadata` (`_pipeline_checkpoints`, `_pipeline_chunk_checkpoints`), `silver` (bảng làm sạch + `snp_sellers`), `gold` (Star Schema), `test_failures` (lưu bản ghi vi phạm dbt test), và `monitoring` (`monitoring.error_records`).
 
-### Data flow
+### Luồng dữ liệu (Data Flow)
 
 ```mermaid
 flowchart TD
@@ -86,20 +88,42 @@ flowchart TD
 
 ---
 
-## 3. Technology Stack
+## 3. Công nghệ sử dụng (Tech Stack)
 
-- **Python (`3.12`)**: `SQLAlchemy`, `pyodbc`, `psycopg2`, `pandas`, `PyYAML`, `python-dotenv`, `unittest` cho bộ máy trích xuất/nạp song song, kiểm soát Schema Contract và kiểm thử tự động.
-- **PostgreSQL (`16`)**: Data Warehouse đích cho các tầng `bronze`, `silver`, `gold`, schema metadata `etl_metadata`, schema lỗi `test_failures`, và metadata DB của Airflow (`airflow_metadb`).
-- **dbt (`dbt-postgres==1.11.0`, `dbt_utils`)**: Thực thi SQL transformation dạng incremental merge tại Silver, `dbt snapshot` (SCD Type 2), Star Schema tại Gold, kiểm tra độ tươi mới nguồn và 4 tầng data test.
-- **Airflow (`Apache Airflow 3.1.0`, `LocalExecutor`)**: Điều phối toàn bộ DAG [olist_medallion_elt.py](file:///d:/code/personal_project/etl_ecommerce_data/airflow/dags/olist_medallion_elt.py) theo `TaskGroup`, hỗ trợ retry exponential backoff, giới hạn concurrency (`max_active_tasks=3`) và webhook alert khi task thất bại.
-- **Docker (`Docker Compose` + custom [airflow/Dockerfile](file:///d:/code/personal_project/etl_ecommerce_data/airflow/Dockerfile))**: Đóng gói sẵn Airflow 3.1, Microsoft ODBC Driver 18 for SQL Server và virtualenv `/opt/etl_venv` độc lập cho ETL & dbt.
+| Thành phần | Công nghệ / Phiên bản | Vai trò |
+|------------|-----------------------|---------|
+| **SQL Server (OLTP)** | Microsoft SQL Server 2022 (`ODBC Driver 18`) | Hệ thống cơ sở dữ liệu giao dịch nguồn (`E_commerce`, `READ COMMITTED`, múi giờ `SRC_DB_TIMEZONE`) |
+| **Python** | 3.12 (`SQLAlchemy`, `pyodbc`, `psycopg2`, `pandas`, `PyYAML`, `python-dotenv`, `unittest`) | Bộ máy trích xuất/nạp song song, kiểm soát Schema Contract/Evolution và kiểm thử tự động |
+| **PostgreSQL** | 16 | Data Warehouse đích (`bronze`, `etl_metadata`, `silver`, `gold`, `test_failures`, `monitoring`) và metadata DB của Airflow (`airflow_metadb`) |
+| **dbt** | `dbt-postgres==1.11.0`, `dbt_utils` | SQL transformation dạng incremental merge tại Silver, `dbt snapshot` (SCD Type 2), Star Schema tại Gold, kiểm tra độ tươi mới nguồn và 4 tầng data test |
+| **Airflow** | Apache Airflow `3.1.0` (`LocalExecutor`) | Điều phối toàn bộ DAG [olist_medallion_elt.py](airflow/dags/olist_medallion_elt.py) theo `TaskGroup`, retry exponential backoff, giới hạn concurrency (`max_active_tasks=3`) và webhook alert khi task thất bại |
+| **Docker** | Docker Compose + custom [airflow/Dockerfile](airflow/Dockerfile) | Đóng gói sẵn Airflow 3.1, Microsoft ODBC Driver 18 for SQL Server và virtualenv `/opt/etl_venv` độc lập cho ETL & dbt |
+| **CI/CD** | [GitHub Actions CI](.github/workflows/ci.yml) | Tự động kiểm tra `python-unit-tests`, `dbt-validation` (kèm service `postgres:16`) và `docker-build` |
 
 ---
 
-## 4. Project Structure
+## 4. Nguồn dữ liệu (Data Sources)
+
+Dữ liệu nguồn được trích xuất từ cơ sở dữ liệu **SQL Server OLTP (`E_commerce`)** dựa trên bộ dữ liệu [Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce), gồm 7 bảng với chiến lược nạp được định nghĩa tập trung trong [src/config/extract_rules.yaml](src/config/extract_rules.yaml):
+
+| Bảng nguồn (SQL Server) | Chiến lược nạp | Bảng đích (Bronze) | Ghi chú |
+|-------------------------|----------------|--------------------|---------|
+| `orders` | `lookback_window` (60 ngày) | `bronze.orders` | Theo dõi thay đổi trạng thái đơn hàng theo cửa sổ lùi |
+| `order_reviews` | `lookback_window` (3 ngày) | `bronze.order_reviews` | Cập nhật điểm và nhận xét mới nhất |
+| `customers` | `full` reload | `bronze.customers` | Nạp lại toàn bộ danh sách khách hàng |
+| `order_items` | `full` reload | `bronze.order_items` | Nạp lại toàn bộ chi tiết dòng hàng |
+| `order_payments` | `full` reload | `bronze.order_payments` | Nạp lại toàn bộ thông tin thanh toán |
+| `products` | `full` reload | `bronze.products` | Nạp lại toàn bộ danh mục sản phẩm |
+| `sellers` | `full` reload | `bronze.sellers` | Nạp lại toàn bộ danh sách người bán |
+
+Mỗi bảng ở tầng Bronze đều được bổ sung 2 cột audit (`_extracted_at`, `_batch_id`) và quản lý trạng thái checkpoint/watermark trong giao dịch ACID.
+
+---
+
+## 5. Cấu trúc dự án (Project Structure)
 
 ```text
-etl_ecommerce_data/
+ecommerce-data-pipeline/
 ├── .github/workflows/ci.yml          # GitHub Actions CI: Unit + Live Postgres 16 Tests, dbt Build/Test, Docker Build
 ├── .env.example                      # Template mẫu biến môi trường cho SQL Server, Postgres, Alert & Airflow
 ├── .gitignore                        # Loại trừ .venv, logs, target, dbt_packages, .env
@@ -157,38 +181,98 @@ etl_ecommerce_data/
 
 ---
 
-## 5. Installation
+## 6. Luồng xử lý dữ liệu (Data Pipeline & Workflow)
 
-1. **Yêu cầu tiên quyết**:
-   - **Python** 3.12 (hoặc 3.11+)
-   - **PostgreSQL** 15/16 và **Microsoft SQL Server** 2017/2019/2022
-   - **Microsoft ODBC Driver 18 for SQL Server** (hoặc Driver 17)
-   - **Docker Desktop / Docker Compose** (nếu chạy Airflow containerized)
-2. **Clone repository và tạo môi trường ảo**:
+### 6.1. Tầng Bronze (`bronze`, `etl_metadata`)
+- Nạp nguyên bản theo chiến lược trong [extract_rules.yaml](src/config/extract_rules.yaml): `lookback_window` cho `orders` (60 ngày) và `order_reviews` (3 ngày); `full` reload cho 5 bảng còn lại (`customers`, `order_items`, `order_payments`, `products`, `sellers`).
+- Bổ sung 2 cột audit (`_extracted_at`, `_batch_id`) và cập nhật checkpoint/watermark ngay trong transaction.
+
+### 6.2. Tầng Silver & Snapshot (`silver`)
+- 7 model `stg_*` chạy `materialized='incremental'` với `incremental_strategy='merge'` và `unique_key` + unique index.
+- Khử trùng lặp bằng `ROW_NUMBER() OVER (PARTITION BY pk ORDER BY _extracted_at DESC)`, chuẩn hóa kiểu dữ liệu và chuỗi (`lower(trim(...))`).
+- Snapshot [snp_sellers.sql](dbt_transform/snapshots/snp_sellers.sql) theo dõi lịch sử thay đổi địa điểm người bán theo chiến lược `check` (SCD Type 2).
+
+### 6.3. Tầng Gold & Điều phối Airflow (`gold`)
+- Xây dựng 5 bảng Dimension (`dim_date`, `dim_location`, `dim_product`, `dim_customer` SCD Type 2, `dim_seller` SCD Type 2 từ `snp_sellers`) và 2 bảng Fact (`fact_orders`, `fact_sales`) với Surrogate Key sinh bởi `dbt_utils.generate_surrogate_key`.
+- Airflow điều phối tuần tự qua các `TaskGroup` (`extract_load_bronze` → `dbt_silver` → `dbt_snapshot` → `dbt_gold` → `dbt_test_business_rules`), xen kẽ 3 nhánh Collector + Quality Gate (`bronze_quality_gate`, `silver_quality_gate`, `gold_quality_gate`) để chặn dữ liệu lỗi đi tiếp xuống tầng phân tích.
+
+---
+
+## 7. Mô hình hóa dữ liệu (Data Modeling)
+
+Kho dữ liệu PostgreSQL (`olist_dwh`) được tổ chức thành **6 schema**:
+
+| Schema | Vai trò | Thành phần chính |
+|--------|---------|------------------|
+| `bronze` | Dữ liệu thô Append-Only & lịch sử nạp | 7 bảng nguồn thô, `_etl_watermarks`, `_etl_run_history` |
+| `etl_metadata` | Checkpoint phục vụ Crash Recovery | `_pipeline_checkpoints`, `_pipeline_chunk_checkpoints` |
+| `silver` | Dữ liệu làm sạch & khử trùng lặp | 7 model `stg_*` (`incremental merge`) + snapshot `snp_sellers` (SCD Type 2) |
+| `gold` | Kimball Star Schema phục vụ BI | 5 Dimensions (`dim_date`, `dim_location`, `dim_product`, `dim_customer` SCD2, `dim_seller` SCD2) & 2 Facts (`fact_orders`, `fact_sales`) |
+| `test_failures` | Lưu toàn bộ bản ghi vi phạm dbt test | Bảng sinh tự động bởi cấu hình `+store_failures: true` |
+| `monitoring` | Giám sát lỗi chất lượng dữ liệu tập trung | `monitoring.error_records` (kèm `row_data JSONB`) |
+
+- **Surrogate Key & Toàn vẹn tham chiếu:** Mọi khóa thay thế được sinh bằng `dbt_utils.generate_surrogate_key`. Các bảng Dimension có sẵn bản ghi unknown (`-1`/`-2`/`-3` hoặc UUID `00000000-0000-0000-0000-000000000000`) để bảo toàn toàn vẹn tham chiếu giữa Fact và Dimension.
+- **Sơ đồ thiết kế chi tiết:** Tham khảo [docs/oltp_olist.drawio](docs/oltp_olist.drawio) (mô hình OLTP nguồn trên SQL Server) và [docs/olap_olist.drawio](docs/olap_olist.drawio) (Star Schema tầng Gold).
+
+---
+
+## 8. Chất lượng dữ liệu & Kiểm thử (Data Quality & Testing)
+
+Dự án áp dụng khung kiểm thử chất lượng 4 tầng kết hợp kiểm thử Python:
+
+| Tầng kiểm tra | Cơ chế / Selector | Nội dung kiểm định | Vị trí cấu hình |
+| :--- | :--- | :--- | :--- |
+| **1. Schema & Source / Bronze** | `schema_manager.py`, `validator.py`, `source freshness`, `source:*` | Chặn thiếu cột PK từ nguồn; đối soát số dòng/mốc thời gian với baseline; cảnh báo freshness 24h / lỗi 48h; kiểm tra `not_null` / `unique` thô. | [src/schema_manager.py](src/schema_manager.py)<br>[dbt_transform/models/staging/sources.yml](dbt_transform/models/staging/sources.yml) |
+| **2. Silver Staging** | `staging --exclude source:*` | `not_null`, `unique`, `unique_combination`, và `accepted_values` cho `order_status`, `payment_type`, `review_score`. | [dbt_transform/models/staging/schema.yml](dbt_transform/models/staging/schema.yml) |
+| **3. Gold Schema** | `marts,test_type:generic` | Kiểm tra duy nhất Surrogate Keys và ràng buộc khóa ngoại (`relationships`) giữa Fact và toàn bộ Dimensions. | [dbt_transform/models/marts/schema.yml](dbt_transform/models/marts/schema.yml) |
+| **4. Gold Business Rules** | 6 singular tests (`assert_*.sql`) | Đối chiếu doanh thu & số lượng item giữa `fact_orders` và `fact_sales`, kiểm tra thứ tự ngày đơn hàng, giá/phí không âm, điểm review 1–5. | [dbt_transform/tests/](dbt_transform/tests/) |
+
+Bất kỳ bản ghi nào vi phạm test dbt đều được ghi toàn bộ dòng (`select *`) vào schema `test_failures` (cấu hình `+store_failures: true` trong [dbt_transform/dbt_project.yml](dbt_transform/dbt_project.yml#L34-L37)) và được [quality_monitor.py](src/quality_monitor.py) (gọi qua `main.py --collect-errors` / `--quality-gate`) chuẩn hóa (kèm `run_id`, `layer`, `table_name`, `test_name`, `column_name`, `error_reason`, `severity`, `row_data JSONB`) để đổ tập trung về bảng **`monitoring.error_records`**.
+
+Các task `collect_*_errors` trong Airflow sử dụng `trigger_rule="all_done"` nên luôn thu thập đủ dữ liệu lỗi ngay cả khi `dbt test` thất bại, sau đó `*_quality_gate` mới kiểm tra ngưỡng `severity = 'error'` để quyết định cho phép chạy tiếp hay dừng DAG.
+
+Chạy toàn bộ bộ kiểm thử tự động Python (Unit Tests, DAG AST, Crash/Resume & Live PostgreSQL Integration):
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+---
+
+## 9. Cài đặt & Cấu hình (Installation & Configuration)
+
+### Yêu cầu môi trường
+
+- **Python** 3.12 (hoặc 3.11+)
+- **PostgreSQL** 15/16 và **Microsoft SQL Server** 2017/2019/2022
+- **Microsoft ODBC Driver 18 for SQL Server** (hoặc Driver 17)
+- **Docker Desktop / Docker Compose** (nếu chạy Airflow containerized)
+
+### Cài đặt
+
+1. **Clone repository và tạo môi trường ảo**:
    ```powershell
-   git clone https://github.com/your-username/etl_ecommerce_data.git
-   cd etl_ecommerce_data
+   git clone https://github.com/phamminhtoan-de/ecommerce-data-pipeline.git
+   cd ecommerce-data-pipeline
    python -m venv .venv
    .\.venv\Scripts\Activate.ps1
    ```
    *(Trên Linux/macOS: `python3 -m venv .venv && source .venv/bin/activate`)*
-3. **Cài đặt thư viện Python**:
+2. **Cài đặt thư viện Python**:
    ```powershell
    pip install --upgrade pip
    pip install -r requirements.txt
    ```
-4. **Cài đặt dbt package (`dbt_utils`) nếu chạy dbt trực tiếp trên máy**:
+3. **Cài đặt dbt package (`dbt_utils`) nếu chạy dbt trực tiếp trên máy**:
    ```powershell
    cd dbt_transform
    ..\.venv\Scripts\dbt.exe deps
    cd ..
    ```
 
----
+### Cấu hình biến môi trường
 
-## 6. Configuration
-
-Tạo file `.env` từ template [`.env.example`](file:///d:/code/personal_project/etl_ecommerce_data/.env.example):
+Tạo file `.env` từ template [`.env.example`](.env.example):
 
 ```powershell
 Copy-Item .env.example .env
@@ -237,15 +321,15 @@ AIRFLOW_FERNET_KEY=your_fernet_key
 AIRFLOW_JWT_SECRET=your_jwt_secret
 ```
 
-*(Lưu ý: khi chạy qua [docker-compose.yml](file:///d:/code/personal_project/etl_ecommerce_data/docker-compose.yml#L26-L36), container Airflow tự động ghi đè `SRC_DB_SERVER=host.docker.internal`, `TGT_DB_HOST=host.docker.internal` và `ALERT_ON_SCRIPT_ERROR=false` để tránh gửi trùng cảnh báo khi Airflow retry.)*
+*(Lưu ý: khi chạy qua [docker-compose.yml](docker-compose.yml#L26-L36), container Airflow tự động ghi đè `SRC_DB_SERVER=host.docker.internal`, `TGT_DB_HOST=host.docker.internal` và `ALERT_ON_SCRIPT_ERROR=false` để tránh gửi trùng cảnh báo khi Airflow retry.)*
 
-Quy tắc trích xuất từng bảng (`strategy`, `chunksize`, `lookback_days`, `primary_keys`, `columns`) được cấu hình tập trung trong [src/config/extract_rules.yaml](file:///d:/code/personal_project/etl_ecommerce_data/src/config/extract_rules.yaml).
+Quy tắc trích xuất từng bảng (`strategy`, `chunksize`, `lookback_days`, `primary_keys`, `columns`) được cấu hình tập trung trong [src/config/extract_rules.yaml](src/config/extract_rules.yaml).
 
 ---
 
-## 7. Pipeline Execution
+## 10. Hướng dẫn chạy & Giám sát (Execution & Monitoring)
 
-### Cách 1: Chạy tự động qua Apache Airflow + Docker Compose (Khuyên dùng)
+### Cách 1: Chạy qua Apache Airflow + Docker Compose (Khuyến nghị)
 
 ```powershell
 # Khởi tạo & bật cụm Airflow 3.1
@@ -259,7 +343,9 @@ Sau khi các container ở trạng thái `Up (healthy)` (`docker compose ps`), t
 docker compose down
 ```
 
-### Cách 2: Chạy thủ công / Debug cục bộ trên PowerShell
+### Cách 2: Chạy trực tiếp qua CLI cục bộ
+
+Chạy thủ công / debug cục bộ trên PowerShell:
 
 ```powershell
 # 1. Kiểm tra kết nối & khởi tạo schema Bronze + bảng metadata
@@ -286,47 +372,7 @@ cd dbt_transform
 cd ..
 ```
 
----
-
-## 8. Data Transformation
-
-1. **Tầng Bronze (`bronze`, `etl_metadata`)**:
-   - Nạp nguyên bản theo chiến lược trong [extract_rules.yaml](file:///d:/code/personal_project/etl_ecommerce_data/src/config/extract_rules.yaml): `lookback_window` cho `orders` (60 ngày) và `order_reviews` (3 ngày); `full` reload cho 5 bảng còn lại (`customers`, `order_items`, `order_payments`, `products`, `sellers`).
-   - Bổ sung 2 cột audit (`_extracted_at`, `_batch_id`) và cập nhật checkpoint/watermark ngay trong transaction.
-2. **Tầng Silver (`silver`)**:
-   - 7 model `stg_*` chạy `materialized='incremental'` với `incremental_strategy='merge'` và `unique_key` + unique index.
-   - Khử trùng lặp bằng `ROW_NUMBER() OVER (PARTITION BY pk ORDER BY _extracted_at DESC)`, chuẩn hóa kiểu dữ liệu và chuỗi (`lower(trim(...))`).
-   - Snapshot [snp_sellers.sql](file:///d:/code/personal_project/etl_ecommerce_data/dbt_transform/snapshots/snp_sellers.sql) theo dõi lịch sử thay đổi địa điểm người bán theo chiến lược `check` (SCD Type 2).
-3. **Tầng Gold (`gold`)**:
-   - Xây dựng 5 bảng Dimension (`dim_date`, `dim_location`, `dim_product`, `dim_customer` SCD Type 2, `dim_seller` SCD Type 2 từ `snp_sellers`) và 2 bảng Fact (`fact_orders`, `fact_sales`) với Surrogate Key sinh bởi `dbt_utils.generate_surrogate_key`.
-   - Có sẵn bản ghi unknown (`-1`/`-2`/`-3` hoặc UUID `00000000-0000-0000-0000-000000000000`) để bảo toàn toàn vẹn tham chiếu.
-
----
-
-## 9. Data Quality
-
-Dự án áp dụng khung kiểm thử chất lượng 4 tầng kết hợp kiểm thử Python:
-
-| Tầng kiểm tra | Cơ chế / Selector | Nội dung kiểm định | Vị trí cấu hình |
-| :--- | :--- | :--- | :--- |
-| **1. Schema & Source / Bronze** | `schema_manager.py`, `validator.py`, `source freshness`, `source:*` | Chặn thiếu cột PK từ nguồn; đối soát số dòng/mốc thời gian với baseline; cảnh báo freshness 24h / lỗi 48h; kiểm tra `not_null` / `unique` thô. | [src/schema_manager.py](file:///d:/code/personal_project/ecommerce_data_pipeline/src/schema_manager.py)<br>[dbt_transform/models/staging/sources.yml](file:///d:/code/personal_project/ecommerce_data_pipeline/dbt_transform/models/staging/sources.yml) |
-| **2. Silver Staging** | `staging --exclude source:*` | `not_null`, `unique`, `unique_combination`, và `accepted_values` cho `order_status`, `payment_type`, `review_score`. | [dbt_transform/models/staging/schema.yml](file:///d:/code/personal_project/etl_ecommerce_data/dbt_transform/models/staging/schema.yml) |
-| **3. Gold Schema** | `marts,test_type:generic` | Kiểm tra duy nhất Surrogate Keys và ràng buộc khóa ngoại (`relationships`) giữa Fact và toàn bộ Dimensions. | [dbt_transform/models/marts/schema.yml](file:///d:/code/personal_project/etl_ecommerce_data/dbt_transform/models/marts/schema.yml) |
-| **4. Gold Business Rules** | 6 singular tests (`assert_*.sql`) | Đối chiếu doanh thu & số lượng item giữa `fact_orders` và `fact_sales`, kiểm tra thứ tự ngày đơn hàng, giá/phí không âm, điểm review 1–5. | [dbt_transform/tests/](file:///d:/code/personal_project/etl_ecommerce_data/dbt_transform/tests/) |
-
-Bất kỳ bản ghi nào vi phạm test dbt đều được ghi toàn bộ dòng (`select *`) vào schema `test_failures` (cấu hình `+store_failures: true` trong [dbt_transform/dbt_project.yml](file:///d:/code/personal_project/ecommerce_data_pipeline/dbt_transform/dbt_project.yml#L34-L37)) và được [quality_monitor.py](file:///d:/code/personal_project/ecommerce_data_pipeline/src/quality_monitor.py) (gọi qua `main.py --collect-errors` / `--quality-gate`) chuẩn hóa (kèm `run_id`, `layer`, `table_name`, `test_name`, `column_name`, `error_reason`, `severity`, `row_data JSONB`) để đổ tập trung về bảng **`monitoring.error_records`**.
-
-Các task `collect_*_errors` trong Airflow sử dụng `trigger_rule="all_done"` nên luôn thu thập đủ dữ liệu lỗi ngay cả khi `dbt test` thất bại, sau đó `*_quality_gate` mới kiểm tra ngưỡng `severity = 'error'` để quyết định cho phép chạy tiếp hay dừng DAG.
-
-Chạy toàn bộ bộ kiểm thử tự động Python (Unit Tests, DAG AST, Crash/Resume & Live PostgreSQL Integration):
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
-
----
-
-## 10. Monitoring and Logging
+### Giám sát & Nhật ký (Monitoring & Logging)
 
 - **Airflow Web UI (`http://localhost:8080`)**: Giám sát trực quan trạng thái từng bảng/model qua 4 `TaskGroup` (`extract_load_bronze`, `dbt_silver`, `dbt_gold`, `dbt_test_business_rules`), 3 nhánh Collector + Quality Gate và các task kiểm tra kết nối/khởi tạo.
 - **Data Quality Monitoring (`monitoring.error_records`)**: Truy vấn tập trung toàn bộ lỗi của cả 3 tầng bằng 1 bảng duy nhất:
@@ -336,20 +382,22 @@ Chạy toàn bộ bộ kiểm thử tự động Python (Unit Tests, DAG AST, Cr
   GROUP BY layer, table_name, test_name, severity, error_reason
   ORDER BY total_errors DESC;
   ```
-- **Webhook Alerting ([core.py](file:///d:/code/personal_project/ecommerce_data_pipeline/src/core.py) & [olist_medallion_elt.py](file:///d:/code/personal_project/ecommerce_data_pipeline/airflow/dags/olist_medallion_elt.py))**: Gửi thông báo qua Slack/Discord khi task Airflow thất bại sau các lần retry (`on_failure_callback`).
+- **Webhook Alerting ([core.py](src/core.py) & [olist_medallion_elt.py](airflow/dags/olist_medallion_elt.py))**: Gửi thông báo qua Slack/Discord khi task Airflow thất bại sau các lần retry (`on_failure_callback`).
 - **Hệ thống Log & Metadata tách tầng**:
-  - [logs/pipeline.log](file:///d:/code/personal_project/etl_ecommerce_data/logs/pipeline.log): Log Extract & Load chuẩn UTC (`RotatingFileHandler`).
-  - [logs/dbt.log](file:///d:/code/personal_project/etl_ecommerce_data/logs/dbt.log): Log biên dịch SQL và kết quả chạy/test của dbt.
+  - `logs/pipeline.log`: Log Extract & Load chuẩn UTC (`RotatingFileHandler`).
+  - `logs/dbt.log`: Log biên dịch SQL và kết quả chạy/test của dbt.
   - `logs/airflow/`: Log chi tiết từng task attempt và `dag_processor` của Airflow.
   - Bảng `etl_metadata._pipeline_checkpoints`, `etl_metadata._pipeline_chunk_checkpoints`, `bronze._etl_watermarks`, và `bronze._etl_run_history` lưu trạng thái chunk, mốc watermark và lịch sử mỗi batch nạp.
 
 ---
 
-## 11. Results
+## 11. Kết quả & Hướng phát triển (Results & Future Improvements)
+
+### Kết quả đầu ra
 
 - Pipeline vận hành hoàn chỉnh end-to-end từ SQL Server qua PostgreSQL Data Warehouse với đầy đủ 6 schema mục tiêu: `bronze`, `etl_metadata`, `silver`, `gold`, `test_failures`, và `monitoring` (`monitoring.error_records`).
 - Bộ kiểm thử Python cục bộ kiểm chứng đầy đủ Unit Tests, cấu trúc DAG `TaskGroup`, crash recovery `IN_PROGRESS` -> resume `>= watermark`, ACID chunk rollback, Schema Evolution và collector `monitoring.error_records` + Quality Gate trực tiếp trên PostgreSQL.
-- Workflow [GitHub Actions CI](file:///d:/code/personal_project/etl_ecommerce_data/.github/workflows/ci.yml) tự động kiểm tra 3 job: `python-unit-tests` (kèm service `postgres:16`), `dbt-validation` (bootstrap Bronze + chạy/test đầy đủ Medallion trên `postgres:16`), và `docker-build`.
+- Workflow [GitHub Actions CI](.github/workflows/ci.yml) tự động kiểm tra 3 job: `python-unit-tests` (kèm service `postgres:16`), `dbt-validation` (bootstrap Bronze + chạy/test đầy đủ Medallion trên `postgres:16`), và `docker-build`.
 - Dữ liệu tầng `gold` sẵn sàng cho truy vấn phân tích BI, ví dụ:
 
 ```sql
@@ -368,9 +416,7 @@ GROUP BY d.year, d.month, d.month_name
 ORDER BY d.year, d.month;
 ```
 
----
-
-## 12. Future Improvements
+### Hướng phát triển tiếp theo
 
 - **Tách riêng `Extract` và `Load` qua vùng Landing Zone (Parquet / MinIO / S3)**: Lưu chunk trung gian dưới dạng Parquet/Object Storage để bước Load vào PostgreSQL có thể retry độc lập mà không cần truy vấn lại SQL Server.
 - **Nối luồng End-to-End theo từng bảng (`Per-table Lineage`)**: Cho phép các bảng nhỏ (`sellers`, `products`) đi thẳng từ `bronze_<table>` -> `silver_stg_<table>` mà không cần chờ các bảng lớn (`order_items`).
@@ -379,7 +425,16 @@ ORDER BY d.year, d.month;
 
 ---
 
-## 13. Author
+## 12. Tài liệu tham khảo & Tác giả (References & Author)
+
+### Tài liệu tham khảo
+
+- [Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce)
+- [Apache Airflow Documentation](https://airflow.apache.org/docs/)
+- [dbt Core Documentation](https://docs.getdbt.com/docs/introduction)
+- [PostgreSQL Documentation](https://www.postgresql.org/docs/)
+
+### Tác giả
 
 - **Tác giả**: Toan Pham (`phamminhtoan318@gmail.com`)
 - **Bộ dữ liệu**: [Brazilian E-Commerce Public Dataset by Olist](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce)
