@@ -22,6 +22,11 @@ def check_sellers(cur):
         dbt("run", "--select", "stg_sellers")
         dbt("snapshot")
         cur.execute("delete from bronze.olist_sellers_dataset where seller_id = %s", (a,))
+        cur.execute("""
+            update bronze.olist_sellers_dataset
+            set seller_city = 'z', _batch_id = 'run2', _extracted_at = '2025-01-02'
+            where seller_id = %s
+        """, (b,))
         dbt("run", "--select", "stg_sellers")
         dbt("snapshot")
         dbt("run", "--select", "dim_location", "dim_seller")
@@ -31,7 +36,7 @@ def check_sellers(cur):
             where seller_id in (%s, %s)
         """, (a, b))
         rows = cur.fetchall()
-        if sorted(rows) != sorted([(a, False, "x"), (b, True, "y")]):
+        if sorted(rows) != sorted([(a, False, "x"), (b, False, "y"), (b, True, "z")]):
             raise AssertionError(f"Incorrect seller history: {rows!r}")
     finally:
         cur.execute("delete from bronze.olist_sellers_dataset where seller_id in (%s, %s)", (a, b))
