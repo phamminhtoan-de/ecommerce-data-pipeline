@@ -328,6 +328,12 @@
             "expression": "SUM ( 'Insights'[OrderCount] )",
             "formatString": "#,0",
             "lineageTag": "1a7470b0-a1ba-589a-bb7a-15c0270b7d91"
+          },
+          {
+            "name": "Late rate",
+            "expression": "DIVIDE ( SUM ( 'Insights'[LateCount] ), [Delivered orders] )",
+            "formatString": "0.0%",
+            "lineageTag": "7d890c41-5908-5dc2-a974-dd595be3cfb9"
           }
         ]
       }
