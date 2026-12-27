@@ -161,6 +161,34 @@ def _resolve_failure_relation(node, failure_schema=None):
     return rel_schema, rel_table
 
 
+def _read_test_artifacts(directory, layer=None):
+    """Reject incomplete and mixed dbt invocations before trusting their results."""
+    directory = Path(directory)
+    artifacts = []
+    for filename in ("manifest.json", "run_results.json"):
+        path = directory / filename
+        try:
+            artifacts.append(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(
+                f"Quality Gate tầng {layer}: không đọc được {path}. Kiểm tra bước dbt test."
+            ) from exc
+    manifest, report = artifacts
+    invocation = report.get("metadata", {}).get("invocation_id")
+    if not invocation or invocation != manifest.get("metadata", {}).get("invocation_id"):
+        raise RuntimeError(f"Thiếu hoặc sai invocation_id của dbt tại {directory}")
+    nodes = manifest.get("nodes", {})
+    results = report.get("results")
+    if not isinstance(results, list) or not results:
+        raise RuntimeError(f"Không có kết quả dbt test tại {directory}")
+    for result in results:
+        if result.get("unique_id") not in nodes or result.get("status") not in (
+            "pass", "warn", "fail", "error"
+        ):
+            raise RuntimeError(f"Kết quả dbt test không hợp lệ tại {directory}: {result.get('unique_id')}")
+    return nodes, results
+
+
 def collect_dbt_errors(
     target_dirs,
     run_id,
@@ -192,18 +220,8 @@ def collect_dbt_errors(
 
         inspector = inspect(conn)
         for dir_item in target_dirs:
-            t_dir = Path(dir_item)
-            results_path = t_dir / "run_results.json"
-            manifest_path = t_dir / "manifest.json"
-            if not results_path.exists() or not manifest_path.exists():
-                logger.warning(f"Không tìm thấy run_results.json hoặc manifest.json tại '{t_dir}'.")
-                continue
-
-            run_results = json.loads(results_path.read_text(encoding="utf-8"))
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-            nodes = manifest.get("nodes", {})
-
-            for res in run_results.get("results", []):
+            nodes, results = _read_test_artifacts(dir_item, layer)
+            for res in results:
                 status = str(res.get("status") or "").lower()
                 if status not in ("fail", "warn", "error"):
                     continue
@@ -256,13 +274,12 @@ def evaluate_quality_gate(
     tgt_engine=None,
     monitoring_schema=MONITORING_SCHEMA,
 ):
-    if target_dirs:
-        missing = [str(d) for d in target_dirs if not (Path(d) / "run_results.json").exists()]
-        if missing:
-            raise RuntimeError(
-                f"Quality Gate tầng '{layer}' dừng: thiếu run_results.json tại {missing} "
-                f"(tiến trình dbt test trước đó bị lỗi hệ thống)."
-            )
+    failed_tests = []
+    for directory in target_dirs or ():
+        _, results = _read_test_artifacts(directory, layer)
+        failed_tests.extend(
+            result["unique_id"] for result in results if result["status"] in ("fail", "error")
+        )
 
     tgt_engine = tgt_engine or get_target_engine()
     init_monitoring_schema(tgt_engine, monitoring_schema=monitoring_schema)
@@ -296,6 +313,8 @@ def evaluate_quality_gate(
                 f"[{r['table_name']}.{r['test_name']}] {cnt} dòng -> {r['error_reason']}"
             )
 
+    if failed_tests and not error_rows:
+        raise RuntimeError(f"Quality Gate: dbt báo lỗi chưa ghi vào monitoring: {failed_tests}")
     if error_rows > 0:
         raise RuntimeError(
             f"Quality Gate tầng '{layer}' KHÔNG ĐẠT (run_id='{run_id}'): "

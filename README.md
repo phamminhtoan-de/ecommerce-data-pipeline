@@ -8,7 +8,7 @@
 [![dbt](https://img.shields.io/badge/dbt-1.12-FF694B.svg?style=flat&logo=dbt&logoColor=white)](https://www.getdbt.com/)
 [![Docker](https://img.shields.io/badge/Docker-Compose-2496ED.svg?style=flat&logo=docker&logoColor=white)](https://www.docker.com/)
 [![SQL Server](https://img.shields.io/badge/SQL_Server-2022-CC292B.svg?style=flat&logo=microsoftsqlserver&logoColor=white)](https://www.microsoft.com/sql-server)
-[![CI Pipeline](https://img.shields.io/badge/CI_Pipeline-Passing-brightgreen.svg?style=flat&logo=githubactions&logoColor=white)](.github/workflows/ci.yml)
+[![CI](https://github.com/phamminhtoan-de/ecommerce-data-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/phamminhtoan-de/ecommerce-data-pipeline/actions/workflows/ci.yml)
 
 ---
 
@@ -51,6 +51,7 @@ flowchart TD
         AF_TB --> AF_CB["4d. collect_bronze_errors<br/>(all_done -> monitoring.error_records)"] --> AF_BG["4e. bronze_quality_gate"]
         AF_VAL --> AF_SLV["5. TaskGroup: dbt_silver<br/>(7 parallel silver_&lt;model&gt; tasks)"]
         AF_BG --> AF_SLV
+        AF_FR --> AF_SLV
         AF_SLV --> AF_TS["6. dbt_test_silver<br/>(staging --exclude source:*)"]
         AF_TS --> AF_CS["6b. collect_silver_errors (all_done)"] --> AF_SG["6c. silver_quality_gate"]
         AF_SG --> AF_SNP["7. dbt_snapshot<br/>(snp_sellers SCD2)"]
@@ -98,7 +99,7 @@ flowchart TD
 | **dbt** | `dbt-postgres==1.11.0`, `dbt_utils` | Incremental merge SQL transforms in Silver, `dbt snapshot` (SCD Type 2), Gold Star Schema, freshness checks, and 4-tier tests |
 | **Airflow** | Apache Airflow `3.1.0` (`LocalExecutor`) | Orchestrates [olist_medallion_elt.py](airflow/dags/olist_medallion_elt.py) via `TaskGroup`s with exponential-backoff retries, `max_active_tasks=3`, and failure webhooks |
 | **Docker** | Docker Compose + custom [airflow/Dockerfile](airflow/Dockerfile) | Packages Airflow 3.1, Microsoft ODBC Driver 18 for SQL Server, and an isolated `/opt/etl_venv` for ETL & dbt |
-| **CI/CD** | [GitHub Actions CI](.github/workflows/ci.yml) | Runs `python-unit-tests`, `dbt-validation` (with `postgres:16`), and `docker-build` jobs automatically |
+| **CI/CD** | [GitHub Actions CI](.github/workflows/ci.yml) | Runs `python-unit-tests`, `dbt-validation` (with `postgres:16`), `airflow-dag` and `docker-build` jobs automatically |
 
 ---
 
@@ -108,13 +109,13 @@ Source data is extracted from a **SQL Server OLTP (`E_commerce`)** database popu
 
 | Source Table (SQL Server) | Load Strategy | Target Bronze Table | Notes |
 |---------------------------|---------------|---------------------|-------|
-| `orders` | `lookback_window` (60 days) | `bronze.orders` | Captures order status changes across a 60-day lookback |
-| `order_reviews` | `lookback_window` (3 days) | `bronze.order_reviews` | Captures updated review scores and comments |
-| `customers` | `full` reload | `bronze.customers` | Full reload of customer records |
-| `order_items` | `full` reload | `bronze.order_items` | Full reload of order line items |
-| `order_payments` | `full` reload | `bronze.order_payments` | Full reload of payment records |
-| `products` | `full` reload | `bronze.products` | Full reload of the product catalog |
-| `sellers` | `full` reload | `bronze.sellers` | Full reload of seller records |
+| `orders` | `lookback_window` (60 days) | `bronze.olist_orders_dataset` | Captures order status changes across a 60-day lookback |
+| `order_reviews` | `lookback_window` (3 days) | `bronze.olist_order_reviews_dataset` | Captures updated review scores and comments |
+| `customers` | `full` reload | `bronze.olist_customers_dataset` | Full reload of customer records |
+| `order_items` | `full` reload | `bronze.olist_order_items_dataset` | Full reload of order line items |
+| `order_payments` | `full` reload | `bronze.olist_order_payments_dataset` | Full reload of payment records |
+| `products` | `full` reload | `bronze.olist_products_dataset` | Full reload of the product catalog |
+| `sellers` | `full` reload | `bronze.olist_sellers_dataset` | Full reload of seller records |
 
 Every Bronze table adds two audit columns (`_extracted_at`, `_batch_id`) and updates checkpoints/watermarks within ACID transactions.
 
@@ -124,6 +125,7 @@ Every Bronze table adds two audit columns (`_extracted_at`, `_batch_id`) and upd
 
 ```text
 ecommerce-data-pipeline/
+├── ci/check_sellers.py               # Two-load SCD2 and order tests
 ├── .github/workflows/ci.yml          # GitHub Actions CI: Unit + Live Postgres 16 Tests, dbt Build/Test, Docker Build
 ├── .env.example                      # Environment template for SQL Server, Postgres, alerts & Airflow
 ├── .gitignore                        # Ignores .venv, logs, target, dbt_packages, .env
@@ -156,6 +158,7 @@ ecommerce-data-pipeline/
 │   └── quality_monitor.py            # Normalizes dbt failures into monitoring.error_records (JSONB) + Quality Gate
 │
 ├── tests/                            # 23 automated tests (Unit + Live PostgreSQL Integration)
+│   ├── test_dbt_artifacts.py
 │   ├── test_schema_contract.py       # Schema Contract & Evolution type mapping tests
 │   ├── test_extract_query.py         # Dynamic SQL builder tests (Watermark, Resume >=, Timezone)
 │   ├── test_state_and_alert.py       # Checkpoint schema & Webhook alert guard tests
@@ -168,7 +171,7 @@ ecommerce-data-pipeline/
 │   ├── profiles.yml                  # PostgreSQL target config (threads: 4, connect_timeout: 60)
 │   ├── macros/                       # generate_schema_name.sql, full_row_tests.sql (incl. unique_combination)
 │   ├── snapshots/snp_sellers.sql     # SCD Type 2 snapshot tracking seller location changes
-│   ├── models/staging/               # sources.yml, schema.yml & 7 stg_* models (dedup + incremental merge)
+│   ├── models/staging/               # sources.yml, schema.yml & 7 stg_* models (6 merges and 1 full table)
 │   ├── models/marts/                 # schema.yml, 5 Dimensions & 2 Facts (fact_orders, fact_sales)
 │   └── tests/                        # 6 singular tests enforcing Gold business rules
 │
@@ -188,9 +191,11 @@ ecommerce-data-pipeline/
 - Appends `_extracted_at` and `_batch_id` audit columns and updates checkpoints/watermarks transactionally.
 
 ### 6.2. Silver Layer & Snapshot (`silver`)
-- 7 `stg_*` models run `materialized='incremental'` with `incremental_strategy='merge'`, `unique_key`, and a unique index.
+- Six `stg_*` models run `materialized='incremental'` with `incremental_strategy='merge'`, `unique_key`, and a unique index. `stg_sellers` mirrors the full Bronze table so snapshot hard deletes close missing sellers. Locations include historical seller addresses.
 - Deduplicates rows using `ROW_NUMBER() OVER (PARTITION BY pk ORDER BY _extracted_at DESC)`, casts types, and normalizes strings (`lower(trim(...))`).
 - Snapshot [snp_sellers.sql](dbt_transform/snapshots/snp_sellers.sql) tracks historical seller location changes using the `check` strategy (SCD Type 2).
+
+Only run the seller snapshot after a complete, validated Bronze reload. A missing seller closes the open version at snapshot time. Older orders keep their original location. A partial source extract can look like a mass deletion, so investigate unexpected row-count drops before retrying. Keep the snapshot table when rebuilding Gold.
 
 ### 6.3. Gold Layer & Airflow Orchestration (`gold`)
 - Builds 5 Dimensions (`dim_date`, `dim_location`, `dim_product`, SCD Type 2 `dim_customer`, and SCD Type 2 `dim_seller` from `snp_sellers`) plus 2 Facts (`fact_orders`, `fact_sales`) using surrogate keys from `dbt_utils.generate_surrogate_key`.
@@ -206,7 +211,7 @@ The PostgreSQL warehouse (`olist_dwh`) is organized into **6 schemas**:
 |--------|------|-------------|
 | `bronze` | Append-only raw data & ingestion history | 7 raw source tables, `_etl_watermarks`, `_etl_run_history` |
 | `etl_metadata` | Crash-recovery checkpoints | `_pipeline_checkpoints`, `_pipeline_chunk_checkpoints` |
-| `silver` | Cleaned & deduplicated staging layer | 7 `stg_*` models (`incremental merge`) + `snp_sellers` snapshot (SCD Type 2) |
+| `silver` | Cleaned & deduplicated staging layer | 6 incremental models and a rebuilt `stg_sellers` + `snp_sellers` snapshot (SCD Type 2) |
 | `gold` | BI-ready Kimball Star Schema | 5 Dimensions (`dim_date`, `dim_location`, `dim_product`, `dim_customer` SCD2, `dim_seller` SCD2) & 2 Facts (`fact_orders`, `fact_sales`) |
 | `test_failures` | Full failing rows from dbt tests | Auto-created via `+store_failures: true` |
 | `monitoring` | Centralized data quality failure table | `monitoring.error_records` (with `row_data JSONB`) |
@@ -217,6 +222,10 @@ The PostgreSQL warehouse (`olist_dwh`) is organized into **6 schemas**:
 ---
 
 ## 8. Data Quality & Testing
+
+[The PostgreSQL regression](ci/check_sellers.py) loads two sellers, removes one on the next load and repeats the snapshot. It checks that only the surviving seller is current and both historical locations still resolve. The Airflow job imports the DAG on Airflow 3.1.0.
+
+Order IDs can repeat across extracts. Bronze checks uniqueness within each batch, and Silver checks the deduplicated ID. Test artifacts are isolated by Airflow run. Both the collector and gate require matching dbt invocation IDs in `manifest.json` and `run_results.json`. Missing, skipped or empty test results block progression. Source freshness must succeed before the Silver tasks run.
 
 The pipeline enforces a 4-tier quality framework paired with automated Python tests:
 
@@ -397,7 +406,7 @@ cd ..
 
 - Full end-to-end pipeline running from SQL Server to PostgreSQL across all 6 target schemas: `bronze`, `etl_metadata`, `silver`, `gold`, `test_failures`, and `monitoring` (`monitoring.error_records`).
 - Local Python test suite validates unit tests, DAG `TaskGroup` structure, `IN_PROGRESS` -> `>= watermark` crash recovery, ACID chunk rollback, Schema Evolution, and `monitoring.error_records` collection + Quality Gates live against PostgreSQL.
-- [GitHub Actions CI](.github/workflows/ci.yml) runs 3 automated jobs: `python-unit-tests` (with `postgres:16`), `dbt-validation` (Bronze bootstrap + full Medallion build/test on `postgres:16`), and `docker-build`.
+- [GitHub Actions CI](.github/workflows/ci.yml) runs 4 automated jobs: `python-unit-tests` (with `postgres:16`), `dbt-validation` (Bronze bootstrap + full Medallion build/test on `postgres:16`), `airflow-dag` and `docker-build`.
 - Gold tables are ready for BI queries, for example:
 
 ```sql
