@@ -12,48 +12,67 @@ from src.core import get_logger
 logger = get_logger(__name__)
 
 
-def init_checkpoint_manager(tgt_engine):
-    create_sql = text(
-        f"""
-        CREATE SCHEMA IF NOT EXISTS "{CHECKPOINT_SCHEMA}";
+def _is_missing_table_error(exc):
+    orig = getattr(exc, "orig", None)
+    if getattr(orig, "pgcode", None) == "42P01":
+        return True
+    err_text = str(exc).lower()
+    return "no such table" in err_text or "undefinedtable" in err_text
 
-        CREATE TABLE IF NOT EXISTS "{CHECKPOINT_SCHEMA}"."{CHECKPOINT_TABLE}" (
-            logical_name     VARCHAR(50) PRIMARY KEY,
-            target_table     VARCHAR(100) NOT NULL,
-            watermark_column VARCHAR(100),
-            last_checkpoint  VARCHAR(50) NOT NULL,
-            last_batch_id    VARCHAR(64),
-            committed_rows   BIGINT DEFAULT 0,
-            status           VARCHAR(20) DEFAULT 'IN_PROGRESS',
-            updated_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-        );
 
-        CREATE TABLE IF NOT EXISTS "{CHECKPOINT_SCHEMA}"."{CHUNK_LOG_TABLE}" (
-            batch_id         VARCHAR(64) NOT NULL,
-            logical_name     VARCHAR(50) NOT NULL,
-            chunk_index      INTEGER NOT NULL,
-            chunk_rows       BIGINT NOT NULL,
-            chunk_max_wm     VARCHAR(50),
-            status           VARCHAR(20) DEFAULT 'COMPLETED',
-            committed_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            PRIMARY KEY (batch_id, logical_name, chunk_index)
-        );
-        """
-    )
+def _quote_table(conn, schema_name, table_name):
+    quote = conn.dialect.identifier_preparer.quote_identifier
+    return f"{quote(schema_name)}.{quote(table_name)}"
+
+
+def init_checkpoint_schema(tgt_engine):
     with tgt_engine.begin() as conn:
+        quote = conn.dialect.identifier_preparer.quote_identifier
+        schema_sql = quote(CHECKPOINT_SCHEMA)
+        ckpt_sql = _quote_table(conn, CHECKPOINT_SCHEMA, CHECKPOINT_TABLE)
+        chunk_sql = _quote_table(conn, CHECKPOINT_SCHEMA, CHUNK_LOG_TABLE)
+
+        create_sql = text(
+            f"""
+            CREATE SCHEMA IF NOT EXISTS {schema_sql};
+
+            CREATE TABLE IF NOT EXISTS {ckpt_sql} (
+                logical_name     VARCHAR(50) PRIMARY KEY,
+                target_table     VARCHAR(100) NOT NULL,
+                watermark_column VARCHAR(100),
+                last_checkpoint  VARCHAR(50) NOT NULL,
+                last_batch_id    VARCHAR(64),
+                committed_rows   BIGINT DEFAULT 0,
+                status           VARCHAR(20) DEFAULT 'IN_PROGRESS',
+                updated_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS {chunk_sql} (
+                batch_id         VARCHAR(64) NOT NULL,
+                logical_name     VARCHAR(50) NOT NULL,
+                chunk_index      INTEGER NOT NULL,
+                chunk_rows       BIGINT NOT NULL,
+                chunk_max_wm     VARCHAR(50),
+                status           VARCHAR(20) DEFAULT 'COMPLETED',
+                committed_at     TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (batch_id, logical_name, chunk_index)
+            );
+            """
+        )
         conn.execute(create_sql)
     logger.debug(f"Đã sẵn sàng bảng quản trị checkpoint '{CHECKPOINT_SCHEMA}.{CHECKPOINT_TABLE}'.")
 
 
-def get_active_checkpoints(tgt_engine):
+def fetch_checkpoints(tgt_engine, allow_missing=False):
     checkpoints = {}
     try:
         with tgt_engine.connect() as conn:
+            ckpt_sql = _quote_table(conn, CHECKPOINT_SCHEMA, CHECKPOINT_TABLE)
             query = text(
                 f"""
                 SELECT logical_name, target_table, watermark_column,
                        last_checkpoint, last_batch_id, committed_rows, status
-                FROM "{CHECKPOINT_SCHEMA}"."{CHECKPOINT_TABLE}";
+                FROM {ckpt_sql};
                 """
             )
             for row in conn.execute(query).mappings():
@@ -65,13 +84,19 @@ def get_active_checkpoints(tgt_engine):
                     "status": row.get("status", "COMPLETED"),
                     "last_batch_id": row.get("last_batch_id"),
                 }
-    except Exception as e:
-        logger.warning(f"Không thể đọc checkpoint từ '{CHECKPOINT_SCHEMA}': {e}")
+    except Exception as exc:
+        if allow_missing and _is_missing_table_error(exc):
+            logger.info(
+                f"Bảng checkpoint '{CHECKPOINT_SCHEMA}.{CHECKPOINT_TABLE}' chưa tồn tại "
+                f"(lần chạy đầu) -> trả về rỗng."
+            )
+            return {}
+        raise
 
     return checkpoints
 
 
-def record_chunk_checkpoint_in_tx(
+def upsert_chunk_checkpoint(
     conn,
     logical_name,
     target_table,
@@ -82,9 +107,12 @@ def record_chunk_checkpoint_in_tx(
     chunk_index=1,
 ):
     checkpoint_val = str(chunk_max_wm)[:19] if chunk_max_wm is not None else "CHUNK_COMMITTED"
+    ckpt_sql = _quote_table(conn, CHECKPOINT_SCHEMA, CHECKPOINT_TABLE)
+    chunk_sql = _quote_table(conn, CHECKPOINT_SCHEMA, CHUNK_LOG_TABLE)
+
     upsert_sql = text(
         f"""
-        INSERT INTO "{CHECKPOINT_SCHEMA}"."{CHECKPOINT_TABLE}"
+        INSERT INTO {ckpt_sql}
             (logical_name, target_table, watermark_column, last_checkpoint,
              last_batch_id, committed_rows, status, updated_at)
         VALUES
@@ -95,7 +123,7 @@ def record_chunk_checkpoint_in_tx(
             watermark_column = EXCLUDED.watermark_column,
             last_checkpoint = EXCLUDED.last_checkpoint,
             last_batch_id = EXCLUDED.last_batch_id,
-            committed_rows = "{CHECKPOINT_SCHEMA}"."{CHECKPOINT_TABLE}".committed_rows + EXCLUDED.committed_rows,
+            committed_rows = {ckpt_sql}.committed_rows + EXCLUDED.committed_rows,
             status = 'IN_PROGRESS',
             updated_at = CURRENT_TIMESTAMP;
         """
@@ -114,7 +142,7 @@ def record_chunk_checkpoint_in_tx(
 
     chunk_log_sql = text(
         f"""
-        INSERT INTO "{CHECKPOINT_SCHEMA}"."{CHUNK_LOG_TABLE}"
+        INSERT INTO {chunk_sql}
             (batch_id, logical_name, chunk_index, chunk_rows, chunk_max_wm, status, committed_at)
         VALUES
             (:batch_id, :logical_name, :chunk_index, :chunk_rows, :chunk_max_wm, 'COMPLETED', CURRENT_TIMESTAMP)
@@ -137,12 +165,13 @@ def record_chunk_checkpoint_in_tx(
     )
 
 
-def reset_table_checkpoint_for_new_batch(tgt_engine, logical_name, target_table, watermark_col, batch_id):
+def reset_table_checkpoint(tgt_engine, logical_name, target_table, watermark_col, batch_id):
     with tgt_engine.begin() as conn:
+        ckpt_sql = _quote_table(conn, CHECKPOINT_SCHEMA, CHECKPOINT_TABLE)
         conn.execute(
             text(
                 f"""
-                INSERT INTO "{CHECKPOINT_SCHEMA}"."{CHECKPOINT_TABLE}"
+                INSERT INTO {ckpt_sql}
                     (logical_name, target_table, watermark_column, last_checkpoint, last_batch_id, committed_rows, status, updated_at)
                 VALUES
                     (:logical_name, :target_table, :wm_col, 'INIT', :batch_id, 0, 'IN_PROGRESS', CURRENT_TIMESTAMP)
@@ -162,14 +191,15 @@ def reset_table_checkpoint_for_new_batch(tgt_engine, logical_name, target_table,
         )
 
 
-def mark_all_checkpoints_completed(tgt_engine, pipeline_stats, batch_id):
+def mark_checkpoints_completed(tgt_engine, pipeline_stats, batch_id):
     with tgt_engine.begin() as conn:
+        ckpt_sql = _quote_table(conn, CHECKPOINT_SCHEMA, CHECKPOINT_TABLE)
         for logical_name, stat in pipeline_stats.items():
             if stat.get("status") == "SUCCESS":
                 conn.execute(
                     text(
                         f"""
-                        UPDATE "{CHECKPOINT_SCHEMA}"."{CHECKPOINT_TABLE}"
+                        UPDATE {ckpt_sql}
                         SET status = 'COMPLETED',
                             last_batch_id = :batch_id,
                             updated_at = CURRENT_TIMESTAMP
@@ -181,7 +211,7 @@ def mark_all_checkpoints_completed(tgt_engine, pipeline_stats, batch_id):
     logger.info(f"Đã đánh dấu checkpoint COMPLETED cho batch '{batch_id}'.")
 
 
-def get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA, target_tables=None):
+def fetch_watermarks(tgt_engine, tgt_schema=TGT_DB_SCHEMA, target_tables=None, allow_missing=False):
     rules = {
         name: rule for name, rule in EXTRACT_PIPELINE_RULES.items()
         if rule.get("watermark_column") and (target_tables is None or name in target_tables)
@@ -191,8 +221,10 @@ def get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA, target_tables=Non
     watermark_states = {}
     try:
         with tgt_engine.connect() as conn:
+            quote = conn.dialect.identifier_preparer.quote_identifier
+            wm_table_sql = _quote_table(conn, tgt_schema, "_etl_watermarks")
             rows = conn.execute(
-                text(f'SELECT logical_name, last_watermark FROM "{tgt_schema}"."_etl_watermarks";')
+                text(f"SELECT logical_name, last_watermark FROM {wm_table_sql};")
             ).mappings()
             for row in rows:
                 if row["logical_name"] in rules and row.get("last_watermark") is not None:
@@ -204,13 +236,20 @@ def get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA, target_tables=Non
                 if not target_table or logical_name in watermark_states:
                     continue
 
+                tgt_table_sql = _quote_table(conn, tgt_schema, target_table)
                 max_val = conn.execute(
-                    text(f'SELECT MAX("{wm_col}") FROM "{tgt_schema}"."{target_table}";')
+                    text(f"SELECT MAX({quote(wm_col)}) FROM {tgt_table_sql};")
                 ).scalar()
                 if max_val is not None:
                     watermark_states[logical_name] = str(max_val)[:19]
-    except Exception as e:
-        logger.warning(f"Chưa thể đọc mốc watermark từ '{tgt_schema}' ({e}) -> Sẽ dùng mốc mặc định.")
+    except Exception as exc:
+        if allow_missing and _is_missing_table_error(exc):
+            logger.info(
+                f"Bảng watermark hoặc bảng đích trong '{tgt_schema}' chưa tồn tại "
+                f"(lần chạy đầu) -> sẽ dùng mốc mặc định."
+            )
+            return {}
+        raise
 
     if watermark_states:
         logger.info(f"Đã đọc mốc watermark từ Target DB: {watermark_states}")
@@ -229,16 +268,17 @@ def upsert_watermark_state(
     batch_id=None,
     overwrite=False,
 ):
+    wm_table_sql = _quote_table(conn, tgt_schema, "_etl_watermarks")
     if overwrite:
         watermark_update_clause = "last_watermark = EXCLUDED.last_watermark,"
     else:
         watermark_update_clause = (
-            f'last_watermark = GREATEST("{tgt_schema}"."_etl_watermarks".last_watermark, EXCLUDED.last_watermark),'
+            f"last_watermark = GREATEST({wm_table_sql}.last_watermark, EXCLUDED.last_watermark),"
         )
 
     upsert_sql = text(
         f"""
-        INSERT INTO "{tgt_schema}"."_etl_watermarks"
+        INSERT INTO {wm_table_sql}
             (logical_name, target_table, watermark_column, last_watermark, last_batch_id, updated_at)
         VALUES
             (:logical_name, :target_table, :watermark_column, :last_watermark, :last_batch_id, CURRENT_TIMESTAMP)
@@ -266,23 +306,24 @@ def save_pipeline_run_history(tgt_engine, tgt_schema, batch_id, pipeline_stats):
     if not tgt_engine or not pipeline_stats:
         return
     try:
-        insert_sql = text(
-            f"""
-            INSERT INTO "{tgt_schema}"."_etl_run_history"
-                (batch_id, logical_name, source_table, target_table, strategy, loaded_rows, elapsed_sec, status, recorded_at)
-            VALUES
-                (:batch_id, :logical_name, :source_table, :target_table, :strategy, :loaded_rows, :elapsed_sec, :status, CURRENT_TIMESTAMP)
-            ON CONFLICT (batch_id, logical_name) DO UPDATE SET
-                source_table = EXCLUDED.source_table,
-                target_table = EXCLUDED.target_table,
-                strategy = EXCLUDED.strategy,
-                loaded_rows = EXCLUDED.loaded_rows,
-                elapsed_sec = EXCLUDED.elapsed_sec,
-                status = EXCLUDED.status,
-                recorded_at = CURRENT_TIMESTAMP;
-            """
-        )
         with tgt_engine.begin() as conn:
+            history_sql = _quote_table(conn, tgt_schema, "_etl_run_history")
+            insert_sql = text(
+                f"""
+                INSERT INTO {history_sql}
+                    (batch_id, logical_name, source_table, target_table, strategy, loaded_rows, elapsed_sec, status, recorded_at)
+                VALUES
+                    (:batch_id, :logical_name, :source_table, :target_table, :strategy, :loaded_rows, :elapsed_sec, :status, CURRENT_TIMESTAMP)
+                ON CONFLICT (batch_id, logical_name) DO UPDATE SET
+                    source_table = EXCLUDED.source_table,
+                    target_table = EXCLUDED.target_table,
+                    strategy = EXCLUDED.strategy,
+                    loaded_rows = EXCLUDED.loaded_rows,
+                    elapsed_sec = EXCLUDED.elapsed_sec,
+                    status = EXCLUDED.status,
+                    recorded_at = CURRENT_TIMESTAMP;
+                """
+            )
             for logical_name, stat in pipeline_stats.items():
                 conn.execute(
                     insert_sql,
@@ -298,5 +339,8 @@ def save_pipeline_run_history(tgt_engine, tgt_schema, batch_id, pipeline_stats):
                     },
                 )
         logger.info(f"Đã lưu thống kê vận hành batch '{batch_id}' vào '{tgt_schema}._etl_run_history'.")
-    except Exception as e:
-        logger.warning(f"Chưa thể lưu lịch sử chạy vào '{tgt_schema}._etl_run_history': {e}")
+    except Exception:
+        logger.warning(
+            f"Chưa thể lưu lịch sử chạy batch '{batch_id}' vào '{tgt_schema}._etl_run_history'.",
+            exc_info=True,
+        )
