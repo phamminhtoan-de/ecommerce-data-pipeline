@@ -1,4 +1,3 @@
-"""Run on the disposable Olist warehouse in GitHub Actions."""
 from contextlib import closing
 import json
 import os
@@ -14,7 +13,6 @@ def dbt(*args):
 
 
 def check_sellers(cur):
-    # Use distinct keys on every run so old SCD2 history cannot affect this check.
     a, b = uuid4().hex, uuid4().hex
     try:
         cur.execute("""
@@ -26,7 +24,6 @@ def check_sellers(cur):
         cur.execute("delete from bronze.olist_sellers_dataset where seller_id = %s", (a,))
         dbt("run", "--select", "stg_sellers")
         dbt("snapshot")
-        # Retrying the same snapshot must not duplicate versions or reopen a seller.
         dbt("snapshot")
         dbt("run", "--select", "dim_location", "dim_seller")
         cur.execute("""
