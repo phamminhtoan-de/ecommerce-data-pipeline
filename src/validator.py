@@ -47,6 +47,7 @@ def measure_source_baseline(
     batch_time=None,
     in_progress_tables=None,
     target_tables=None,
+    measure_batch=True,
 ):
     logger.info("=== BẮT ĐẦU ĐO ĐẠC THÔNG SỐ BASELINE TỪ SOURCE ===")
     engine = engine or get_source_engine()
@@ -93,8 +94,8 @@ def measure_source_baseline(
                 conn, template, schema, actual_name, primary_keys,
                 rule.get("watermark_column") if strategy == "full" else None,
             )
-            expected_extract_rows = expected_row_count
-            if strategy != "full":
+            expected_extract_rows = expected_row_count if strategy == "full" else None
+            if strategy != "full" and measure_batch:
                 dyn_query = build_dynamic_query(
                     logical_name,
                     actual_name,
@@ -138,7 +139,6 @@ def validate_staging_against_baseline(
 ):
     logger.info("=== BẮT ĐẦU ĐỐI CHIẾU TẦNG BRONZE VỚI BASELINE ===")
     tgt_engine = tgt_engine or get_target_engine()
-    pipeline_stats = pipeline_stats or {}
     errors = []
     template = VALIDATE_SQL_PATH.read_text(encoding="utf-8")
 
@@ -168,8 +168,11 @@ def validate_staging_against_baseline(
             stg_rows, stg_date = _audit_table(
                 conn, template, tgt_schema, tbl_name, primary_keys, src_date["column"] if src_date else None,
             )
-            loaded_rows = pipeline_stats.get(logical_name, {}).get("loaded_rows", 0)
-            if logical_name in pipeline_stats and strategy == "full" and loaded_rows != stg_rows:
+            loaded_rows = (pipeline_stats or {}).get(logical_name, {}).get("loaded_rows")
+            if pipeline_stats is not None and loaded_rows is None:
+                errors.append(f"Thiếu thống kê nạp dữ liệu cho bảng '{logical_name}'.")
+                continue
+            if loaded_rows is not None and strategy == "full" and loaded_rows != stg_rows:
                 err = (
                     f"Thất thoát dữ liệu Bronze bảng '{logical_name}': đã nạp {loaded_rows:,} dòng "
                     f"nhưng Bronze chỉ lưu {stg_rows:,} dòng (lệch {abs(loaded_rows - stg_rows):,} dòng)!"
@@ -192,6 +195,11 @@ def validate_staging_against_baseline(
                     )
                 else:
                     logger.info(f"Khớp số dòng bảng '{logical_name}': 100% ({stg_rows:,} dòng).")
+            elif loaded_rows is None:
+                logger.warning(
+                    f"Bỏ qua đối chiếu số dòng incremental của '{logical_name}' vì thiếu --run-id. "
+                    "Vẫn kiểm tra cột và khóa chính."
+                )
             else:
                 if loaded_rows < expected_extract_rows:
                     err = (

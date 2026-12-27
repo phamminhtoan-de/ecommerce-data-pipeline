@@ -284,18 +284,8 @@ def _run_validate_only(args, target_tables):
             source_baseline, pipeline_stats = _load_validation_snapshots(args.run_id, expected_tables)
         else:
             test_connections()
-            active_checkpoints = get_active_checkpoints(tgt_engine)
-            in_progress_tables = {
-                name for name, cp in active_checkpoints.items() if cp.get("status") == "IN_PROGRESS"
-            }
-            watermark_states = get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA)
-            source_baseline = measure_source_baseline(
-                watermark_states=watermark_states,
-                batch_time=datetime.now(timezone.utc),
-                in_progress_tables=in_progress_tables,
-                target_tables=target_tables,
-            )
-            pipeline_stats = {}
+            source_baseline = measure_source_baseline(target_tables=target_tables, measure_batch=False)
+            pipeline_stats = None
 
         validate_staging_against_baseline(
             source_baseline=source_baseline,
