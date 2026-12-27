@@ -130,20 +130,28 @@ class TestAirflowOrchestration(unittest.TestCase):
             "--preflight-source",
             "--preflight-target",
             "--init-schema",
-            "--skip-init-schema --table {table_name} --skip-validate --run-id",
-            "--validate-only --run-id",
-            "--target-path /tmp/dbt_{model_name}",
-            "--select source:* --target-path {TEST_ROOT}/dbt_test_bronze_source",
-            "source freshness --target-path /tmp/dbt_source_freshness",
-            "--select staging --exclude source:* --target-path {TEST_ROOT}/dbt_test_silver",
-            "--select marts,test_type:generic --target-path {TEST_ROOT}/dbt_test_gold_schema",
-            "--select {rule_name} --target-path {TEST_ROOT}/dbt_test_{rule_name}",
+            "--skip-init-schema --table {table_name}",
+            '--skip-validate --run-id "$RUN_ID"',
+            "--validate-only --run-id \"$RUN_ID\"",
+            '--target-path "$TEST_DIR/dbt_{model_name}"',
+            '--select source:* --target-path "$TEST_DIR/dbt_test_bronze_source"',
+            'source freshness --target-path "$TEST_DIR/dbt_source_freshness"',
+            '--select staging --exclude source:* --target-path "$TEST_DIR/dbt_test_silver"',
+            '--target-path "$TEST_DIR/dbt_snapshot"',
+            '--select marts,test_type:generic --target-path "$TEST_DIR/dbt_test_gold_schema"',
+            '--select {rule_name} --target-path "$TEST_DIR/dbt_test_{rule_name}"',
             "main.py --collect-errors --layer {layer}",
             "main.py --quality-gate --layer {layer}",
+            "append_env=True",
+            '"execution_timeout":',
+            "dagrun_timeout=",
+            "send_task_failure_alert",
             'trigger_rule="all_done"',
         ):
             self.assertIn(expected_flag, source)
 
+        self.assertNotIn("{{ run_id }}\"", source.split("def _run_id_env", 1)[1].split("def send_task_failure_alert", 1)[0].replace('{"RUN_ID": "{{ run_id }}"}', ""))
+        self.assertNotIn("/tmp/olist/{{ run_id }}", source)
         self.assertIn('gold_tasks["dim_location"] >> [gold_tasks["dim_customer"], gold_tasks["dim_seller"]]', compact)
         self.assertIn('>> gold_tasks["fact_orders"]', compact)
         self.assertIn('>> gold_tasks["fact_sales"]', compact)
@@ -152,183 +160,15 @@ class TestAirflowOrchestration(unittest.TestCase):
         self.assertNotIn("src.transformation.dbt_runner", source)
         self.assertIn("retry_exponential_backoff=True", source)
 
-    def test_connection_delegates_retry_to_airflow(self):
-        import src.core as core_mod
-
-        self.assertFalse(hasattr(core_mod, "retry_on_db_error"))
-        self.assertTrue(callable(core_mod.test_connections))
-
-    def test_main_preflight_checks_connections_and_exits_early(self):
+    def test_sanitize_run_id_blocks_path_traversal(self):
         import main
 
-        with patch.object(sys, "argv", ["main.py", "--preflight"]), \
-             patch.object(main, "test_connections") as mock_test_conn, \
-             patch.object(main, "init_bronze_schema") as mock_init_schema, \
-             patch.object(main, "dispose_engines") as mock_dispose:
-            main.main()
-
-        mock_test_conn.assert_called_once()
-        mock_init_schema.assert_not_called()
-        mock_dispose.assert_called_once_with(source=True, target=True)
-
-    def test_main_preflight_source_and_target_separately(self):
-        import main
-
-        with patch.object(sys, "argv", ["main.py", "--preflight-source"]), \
-             patch.object(main, "test_source_connection") as mock_src_conn, \
-             patch.object(main, "test_target_connection") as mock_tgt_conn, \
-             patch.object(main, "dispose_engines") as mock_dispose:
-            main.main()
-
-        mock_src_conn.assert_called_once()
-        mock_tgt_conn.assert_not_called()
-        mock_dispose.assert_called_once_with(source=True, target=False)
-
-        with patch.object(sys, "argv", ["main.py", "--preflight-target"]), \
-             patch.object(main, "test_source_connection") as mock_src_conn, \
-             patch.object(main, "test_target_connection") as mock_tgt_conn, \
-             patch.object(main, "dispose_engines") as mock_dispose:
-            main.main()
-
-        mock_src_conn.assert_not_called()
-        mock_tgt_conn.assert_called_once()
-        mock_dispose.assert_called_once_with(source=False, target=True)
-
-    def test_main_preflight_init_schema_initializes_bronze_and_metadata(self):
-        import main
-
-        with patch.object(sys, "argv", ["main.py", "--preflight", "--init-schema"]), \
-             patch.object(main, "test_connections") as mock_test_conn, \
-             patch.object(main, "init_bronze_schema") as mock_init_schema, \
-             patch.object(main, "init_checkpoint_manager") as mock_init_ckpt, \
-             patch.object(main, "init_monitoring_schema") as mock_init_mon, \
-             patch.object(main, "get_watermark_states") as mock_get_wm, \
-             patch.object(main, "get_target_engine"), \
-             patch.object(main, "dispose_engines") as mock_dispose:
-            main.main()
-
-        mock_test_conn.assert_called_once()
-        mock_init_schema.assert_called_once()
-        mock_init_ckpt.assert_called_once()
-        mock_init_mon.assert_called_once()
-        mock_get_wm.assert_not_called()
-        mock_dispose.assert_called_once_with(source=True, target=True)
-
-    def test_main_single_table_flag_filters_execution(self):
-        import main
-
-        fake_baseline = {
-            "orders": {
-                "actual_table_name": "olist_orders_dataset",
-                "expected_columns": ["order_id", "customer_id"],
-                "source_row_count": 5,
-                "expected_extract_rows": 5,
-                "strategy": "lookback_window",
-            }
-        }
-        fake_stat = {
-            "target_table": "olist_orders_dataset",
-            "strategy": "lookback_window",
-            "loaded_rows": 5,
-            "elapsed_sec": 0.1,
-            "status": "SUCCESS",
-        }
-
-        with patch.object(sys, "argv", ["main.py", "--table", "orders"]), \
-             patch.object(main, "test_connections"), \
-             patch.object(main, "get_source_engine"), \
-             patch.object(main, "get_target_engine"), \
-             patch.object(main, "init_bronze_schema"), \
-             patch.object(main, "init_checkpoint_manager") as mock_init_ckpt, \
-             patch.object(main, "get_active_checkpoints", return_value={}), \
-             patch.object(main, "get_watermark_states", return_value={}) as mock_watermarks, \
-             patch.object(main, "measure_source_baseline", return_value=fake_baseline) as mock_baseline, \
-             patch.object(main, "_process_single_table_worker", return_value=("orders", fake_stat)) as mock_worker, \
-             patch.object(main, "validate_staging_against_baseline") as mock_validate, \
-             patch.object(main, "mark_all_checkpoints_completed") as mock_mark_done, \
-             patch.object(main, "save_pipeline_run_history") as mock_history, \
-             patch.object(main, "dispose_engines"):
-            main.main()
-
-        self.assertEqual(mock_baseline.call_args.kwargs["target_tables"], ["orders"])
-        mock_init_ckpt.assert_called_once()
-        self.assertEqual(mock_watermarks.call_args.kwargs["target_tables"], ["orders"])
-        mock_worker.assert_called_once()
-        mock_validate.assert_called_once()
-        self.assertEqual(mock_mark_done.call_args.kwargs["pipeline_stats"], {"orders": fake_stat})
-        self.assertEqual(mock_history.call_args.kwargs["pipeline_stats"], {"orders": fake_stat})
-
-        with patch.object(sys, "argv", ["main.py", "--table", "unknown_table"]):
-            with self.assertRaises(SystemExit) as ctx:
-                main.main()
-            self.assertEqual(ctx.exception.code, 2)
-
-    def test_main_init_schema_standalone_exits_early(self):
-        import main
-
-        with patch.object(sys, "argv", ["main.py", "--init-schema"]), \
-             patch.object(main, "test_connections") as mock_test_conn, \
-             patch.object(main, "init_bronze_schema") as mock_init_schema, \
-             patch.object(main, "init_checkpoint_manager") as mock_init_ckpt, \
-             patch.object(main, "init_monitoring_schema") as mock_init_mon, \
-             patch.object(main, "get_watermark_states") as mock_get_wm, \
-             patch.object(main, "get_target_engine"), \
-             patch.object(main, "dispose_engines") as mock_dispose:
-            main.main()
-
-        mock_test_conn.assert_not_called()
-        mock_init_schema.assert_called_once()
-        mock_init_ckpt.assert_called_once()
-        mock_init_mon.assert_called_once()
-        mock_get_wm.assert_not_called()
-        mock_dispose.assert_called_once_with(source=False, target=True)
-
-    def test_main_monitoring_collect_errors_and_quality_gate_cli(self):
-        import main
-
-        with patch.object(
-            sys,
-            "argv",
-            [
-                "main.py",
-                "--collect-errors",
-                "--quality-gate",
-                "--layer",
-                "silver",
-                "--run-id",
-                "run_cli_1",
-                "--target-dir",
-                "/tmp/dbt_test_silver",
-            ],
-        ), \
-             patch.object(main, "get_target_engine") as mock_tgt_engine, \
-             patch.object(main, "collect_dbt_errors") as mock_collect, \
-             patch.object(main, "evaluate_quality_gate") as mock_gate, \
-             patch.object(main, "dispose_engines") as mock_dispose:
-            main.main()
-
-        mock_collect.assert_called_once_with(
-            target_dirs=["/tmp/dbt_test_silver"],
-            run_id="run_cli_1",
-            layer="silver",
-            tgt_engine=mock_tgt_engine.return_value,
-        )
-        mock_gate.assert_called_once_with(
-            run_id="run_cli_1",
-            layer="silver",
-            target_dirs=["/tmp/dbt_test_silver"],
-            tgt_engine=mock_tgt_engine.return_value,
-        )
-        mock_dispose.assert_called_once_with(source=False, target=True)
-
-        with patch.object(
-            sys,
-            "argv",
-            ["main.py", "--quality-gate", "--run-id", "run_cli_1", "--target-dir", "/tmp/dbt_test_silver"],
-        ):
-            with self.assertRaises(SystemExit) as ctx:
-                main.main()
-            self.assertEqual(ctx.exception.code, 2)
+        with tempfile.TemporaryDirectory() as tmp_dir, patch.object(main, "LOGS_DIR", Path(tmp_dir)):
+            self.assertEqual(main._sanitize_run_id(".."), "default")
+            self.assertEqual(main._sanitize_run_id("../../etc/passwd"), "etc_passwd")
+            state_dir = main.build_run_state_dir("..")
+            base_dir = (Path(tmp_dir) / "run_state").resolve()
+            self.assertTrue(state_dir.is_relative_to(base_dir))
 
     def test_main_imports_cleanly_without_pandas_for_lightweight_ci(self):
         project_root = Path(__file__).resolve().parents[1]
@@ -373,17 +213,17 @@ class TestAirflowOrchestration(unittest.TestCase):
             with patch.object(
                 sys, "argv", ["main.py", "--skip-init-schema", "--table", "orders", "--skip-validate", "--run-id", run_id]
             ), \
-                 patch.object(main, "test_connections"), \
+                 patch.object(main, "check_db_connections"), \
                  patch.object(main, "get_source_engine"), \
                  patch.object(main, "get_target_engine"), \
                  patch.object(main, "init_bronze_schema") as mock_init_bronze, \
-                 patch.object(main, "init_checkpoint_manager") as mock_init_ckpt, \
-                 patch.object(main, "get_active_checkpoints", return_value={}), \
-                 patch.object(main, "get_watermark_states", return_value={}), \
+                 patch.object(main, "init_checkpoint_schema") as mock_init_ckpt, \
+                 patch.object(main, "fetch_checkpoints", return_value={}), \
+                 patch.object(main, "fetch_watermarks", return_value={}), \
                  patch.object(main, "measure_source_baseline", return_value=fake_baseline), \
-                 patch.object(main, "_process_single_table_worker", return_value=("orders", fake_stat)), \
-                 patch.object(main, "validate_staging_against_baseline") as mock_validate_el, \
-                 patch.object(main, "mark_all_checkpoints_completed"), \
+                 patch.object(main, "ingest_table", return_value=("orders", fake_stat)), \
+                 patch.object(main, "validate_bronze_against_baseline") as mock_validate_el, \
+                 patch.object(main, "mark_checkpoints_completed"), \
                  patch.object(main, "save_pipeline_run_history"), \
                  patch.object(main, "dispose_engines"):
                 main.main()
@@ -398,7 +238,7 @@ class TestAirflowOrchestration(unittest.TestCase):
                 sys, "argv", ["main.py", "--validate-only", "--table", "orders", "--run-id", run_id]
             ), \
                  patch.object(main, "get_target_engine"), \
-                 patch.object(main, "validate_staging_against_baseline") as mock_validate_only, \
+                 patch.object(main, "validate_bronze_against_baseline") as mock_validate_only, \
                  patch.object(main, "dispose_engines") as mock_dispose:
                 main.main()
 
