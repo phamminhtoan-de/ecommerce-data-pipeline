@@ -83,7 +83,14 @@ services:
       - bash
       - -c
       - |
-        python3 -c 'import json, os; u = os.getenv("AIRFLOW_ADMIN_USER", "admin"); p = os.getenv("AIRFLOW_ADMIN_PASSWORD", "admin"); open("/opt/airflow/simple_auth_passwords.json", "w").write(json.dumps({u: p}))'
+        python3 - <<'PY'
+        import json, os
+        u = os.getenv("AIRFLOW_ADMIN_USER", "admin")
+        p = os.environ["AIRFLOW_ADMIN_PASSWORD"]
+        fd = os.open("/opt/airflow/simple_auth_passwords.json", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({u: p}, f)
+        PY
         exec airflow api-server
     ports:
       - "${AIRFLOW_PORT:-8080}:8080"
