@@ -6,10 +6,10 @@ from sqlalchemy import text
 
 from src.config.settings import TGT_DB_SCHEMA
 from src.core import get_logger
-from src.schema_manager import sync_target_schema_evolution
+from src.schema_manager import add_missing_target_columns
 from src.state_store import (
-    record_chunk_checkpoint_in_tx,
-    reset_table_checkpoint_for_new_batch,
+    reset_table_checkpoint,
+    upsert_chunk_checkpoint,
     upsert_watermark_state,
 )
 
@@ -25,20 +25,21 @@ class ChunkLoadError(Exception):
         self.last_checkpoint_wm = last_checkpoint_wm
 
 
-def _psql_copy_method(table, conn, keys, data_iter):
+def copy_rows_to_postgres(table, conn, keys, data_iter):
+    quote = conn.dialect.identifier_preparer.quote_identifier
     dbapi_conn = conn.connection
     with dbapi_conn.cursor() as cur, io.StringIO() as s_buf:
         writer = csv.writer(s_buf, delimiter="\t", quotechar='"', quoting=csv.QUOTE_MINIMAL)
         writer.writerows(data_iter)
         s_buf.seek(0)
 
-        tbl = f'"{table.schema}"."{table.name}"' if table.schema else f'"{table.name}"'
-        cols = ", ".join(f'"{k}"' for k in keys)
+        tbl = f"{quote(table.schema)}.{quote(table.name)}" if table.schema else quote(table.name)
+        cols = ", ".join(quote(k) for k in keys)
         copy_sql = f"COPY {tbl} ({cols}) FROM STDIN WITH (FORMAT CSV, DELIMITER E'\\t', NULL '')"
         cur.copy_expert(sql=copy_sql, file=s_buf)
 
 
-def stream_load_table_to_postgres(
+def load_table_chunks(
     chunk_stream,
     table_name,
     strategy,
@@ -55,44 +56,61 @@ def stream_load_table_to_postgres(
 
     if norm_strategy == "full":
         last_batch_id = batch_id
-        with tgt_engine.begin() as conn:
-            conn.execute(text(f'TRUNCATE TABLE "{tgt_schema}"."{table_name}";'))
-            logger.info(f'Đã làm sạch (TRUNCATE) bảng "{tgt_schema}"."{table_name}" (giữ nguyên cấu trúc DDL).')
+        chunk_idx = 0
+        try:
+            with tgt_engine.begin() as conn:
+                quote = conn.dialect.identifier_preparer.quote_identifier
+                quoted_table = f"{quote(tgt_schema)}.{quote(table_name)}"
+                conn.execute(text(f"TRUNCATE TABLE {quoted_table};"))
+                logger.info(f"Đã làm sạch (TRUNCATE) bảng {quoted_table} (giữ nguyên cấu trúc DDL).")
 
-            for chunk in chunk_stream:
-                if chunk.empty:
-                    continue
-                if "_batch_id" in chunk.columns:
-                    last_batch_id = str(chunk["_batch_id"].iloc[0])
-                chunk.to_sql(
-                    name=table_name,
-                    con=conn,
-                    schema=tgt_schema,
-                    if_exists="append",
-                    index=False,
-                    method=_psql_copy_method,
-                )
-                total_rows += len(chunk)
+                for chunk in chunk_stream:
+                    chunk_idx += 1
+                    if chunk.empty:
+                        continue
+                    if "_batch_id" in chunk.columns:
+                        last_batch_id = str(chunk["_batch_id"].iloc[0])
+                    chunk.to_sql(
+                        name=table_name,
+                        con=conn,
+                        schema=tgt_schema,
+                        if_exists="append",
+                        index=False,
+                        method=copy_rows_to_postgres,
+                    )
+                    total_rows += len(chunk)
+                    if chunk_idx == 1 or chunk_idx % 10 == 0:
+                        logger.debug(
+                            f"Full load chunk #{chunk_idx} '{logical_name or table_name}': "
+                            f"{len(chunk):,} dòng (lũy kế {total_rows:,} dòng)"
+                        )
 
-            if logical_name and watermark_column:
-                max_val = conn.execute(
-                    text(f'SELECT MAX("{watermark_column}") FROM "{tgt_schema}"."{table_name}";')
-                ).scalar()
-                if max_val is not None:
-                    upsert_watermark_state(
-                        conn=conn,
-                        tgt_schema=tgt_schema,
-                        logical_name=logical_name,
-                        target_table=table_name,
-                        watermark_column=watermark_column,
-                        max_watermark=max_val,
-                        batch_id=last_batch_id,
-                        overwrite=True,
-                    )
-                    logger.info(
-                        f"Đã cập nhật mốc watermark ban đầu cho '{logical_name}' "
-                        f"({watermark_column} = {str(max_val)[:19]}) sau khi nạp Full Refresh."
-                    )
+                if logical_name and watermark_column:
+                    max_val = conn.execute(
+                        text(f"SELECT MAX({quote(watermark_column)}) FROM {quoted_table};")
+                    ).scalar()
+                    if max_val is not None:
+                        upsert_watermark_state(
+                            conn=conn,
+                            tgt_schema=tgt_schema,
+                            logical_name=logical_name,
+                            target_table=table_name,
+                            watermark_column=watermark_column,
+                            max_watermark=max_val,
+                            batch_id=last_batch_id,
+                            overwrite=True,
+                        )
+                        logger.info(
+                            f"Đã cập nhật mốc watermark ban đầu cho '{logical_name}' "
+                            f"({watermark_column} = {str(max_val)[:19]}) sau khi nạp Full Refresh."
+                        )
+        except Exception as exc:
+            raise ChunkLoadError(
+                original_error=exc,
+                batch_idx=chunk_idx,
+                committed_rows=0,
+                last_checkpoint_wm=None,
+            ) from exc
         return total_rows
 
     import pandas as pd
@@ -100,7 +118,7 @@ def stream_load_table_to_postgres(
     batch_idx = 0
     last_checkpoint_wm = None
     if logical_name and not rule.get("resume_in_progress"):
-        reset_table_checkpoint_for_new_batch(
+        reset_table_checkpoint(
             tgt_engine,
             logical_name,
             table_name,
@@ -134,7 +152,7 @@ def stream_load_table_to_postgres(
                     schema=tgt_schema,
                     if_exists="append",
                     index=False,
-                    method=_psql_copy_method,
+                    method=copy_rows_to_postgres,
                 )
 
                 if logical_name and watermark_column and chunk_max_wm is not None:
@@ -151,7 +169,7 @@ def stream_load_table_to_postgres(
                     last_checkpoint_wm = chunk_max_wm
 
                 if logical_name:
-                    record_chunk_checkpoint_in_tx(
+                    upsert_chunk_checkpoint(
                         conn=conn,
                         logical_name=logical_name,
                         target_table=table_name,
@@ -163,27 +181,27 @@ def stream_load_table_to_postgres(
                     )
 
             total_rows += chunk_rows
-            logger.debug(
-                f"Batch #{batch_idx} commit bảng '{logical_name}': đã commit {chunk_rows:,} dòng "
-                f"(checkpoint: {str(chunk_max_wm)[:19] if chunk_max_wm else 'N/A'}, lũy kế: {total_rows:,} dòng)"
-            )
-    except Exception as e:
-        logger.error(
-            f"Rollback checkpoint bảng '{logical_name}' tại chunk #{batch_idx}: {e}. "
-            f"-> Đã rollback riêng chunk #{batch_idx}. Tiến độ đã checkpoint thành công ({total_rows:,} dòng, "
-            f"checkpoint: {str(last_checkpoint_wm)[:19] if last_checkpoint_wm else 'N/A'}) vẫn được bảo toàn trong DB!"
+            if batch_idx == 1 or batch_idx % 10 == 0:
+                logger.debug(
+                    f"Batch #{batch_idx} commit bảng '{logical_name}': đã commit {chunk_rows:,} dòng "
+                    f"(checkpoint: {str(chunk_max_wm)[:19] if chunk_max_wm else 'N/A'}, lũy kế: {total_rows:,} dòng)"
+                )
+    except Exception as exc:
+        logger.debug(
+            f"Rollback chunk #{batch_idx} bảng '{logical_name}' (batch_id={batch_id}, "
+            f"committed_rows={total_rows:,}, last_wm={str(last_checkpoint_wm)[:19] if last_checkpoint_wm else 'N/A'}): {exc}"
         )
         raise ChunkLoadError(
-            original_error=e,
+            original_error=exc,
             batch_idx=batch_idx,
             committed_rows=total_rows,
             last_checkpoint_wm=last_checkpoint_wm,
-        ) from e
+        ) from exc
 
     return total_rows
 
 
-def load_single_table(
+def load_table(
     logical_name,
     actual_name,
     rule,
@@ -201,7 +219,7 @@ def load_single_table(
     try:
         if rule.get("resolved_columns"):
             cols_to_sync = list(rule["resolved_columns"]) + ["_extracted_at", "_batch_id"]
-            sync_target_schema_evolution(
+            add_missing_target_columns(
                 tgt_engine=tgt_engine,
                 tgt_schema=tgt_schema,
                 target_table=target_table,
@@ -209,7 +227,7 @@ def load_single_table(
                 source_columns_meta=rule.get("source_columns"),
             )
 
-        loaded_rows = stream_load_table_to_postgres(
+        loaded_rows = load_table_chunks(
             chunk_stream=chunk_stream,
             table_name=target_table,
             strategy=strategy,
@@ -231,10 +249,11 @@ def load_single_table(
         }
     except ChunkLoadError as cle:
         elapsed = time.time() - t0
-        logger.warning(
-            f"Nạp từng phần bảng '{logical_name}' dừng ở chunk #{cle.batch_idx}. "
-            f"Đã lưu checkpoint {cle.committed_rows:,} dòng vào {tgt_schema}.{target_table} "
-            f"(mốc watermark: {str(cle.last_checkpoint_wm)[:19] if cle.last_checkpoint_wm else 'N/A'})."
+        logger.exception(
+            f"Nạp bảng '{logical_name}' ({tgt_schema}.{target_table}, strategy={strategy}, "
+            f"batch_id={batch_id}) dừng tại chunk #{cle.batch_idx}. "
+            f"Đã commit {cle.committed_rows:,} dòng "
+            f"(watermark: {str(cle.last_checkpoint_wm)[:19] if cle.last_checkpoint_wm else 'N/A'})."
         )
         return {
             "source_table": actual_name,
@@ -244,14 +263,21 @@ def load_single_table(
             "elapsed_sec": round(elapsed, 2),
             "status": f"FAILED_AT_CHUNK_{cle.batch_idx} ({cle.original_error})",
         }
-    except Exception as e:
+    except Exception as exc:
         elapsed = time.time() - t0
-        logger.error(f"Lỗi khi nạp bảng '{logical_name}' -> Đã rollback: {e}")
+        logger.exception(
+            f"Lỗi khi nạp bảng '{logical_name}' ({tgt_schema}.{target_table}, "
+            f"strategy={strategy}, batch_id={batch_id}, loaded_rows=0)."
+        )
         return {
             "source_table": actual_name,
             "target_table": f"{tgt_schema}.{target_table}",
             "strategy": strategy,
             "loaded_rows": 0,
             "elapsed_sec": round(elapsed, 2),
-            "status": f"FAILED ({e})",
+            "status": f"FAILED ({exc})",
         }
+    finally:
+        close = getattr(chunk_stream, "close", None)
+        if callable(close):
+            close()
