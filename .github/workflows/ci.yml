@@ -15,6 +15,9 @@ on:
       - 'fix/**'
       - 'feature/**'
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -135,6 +138,9 @@ jobs:
           (cd dbt_transform && dbt test --select test_type:singular --target-path /tmp/dbt_test_business_rules)
           python main.py --collect-errors --quality-gate --layer gold --run-id "$RUN_ID" --target-dir /tmp/dbt_test_gold_schema /tmp/dbt_test_business_rules
 
+      - name: Check seller deletions and cross-batch order IDs
+        run: python ci/check_sellers.py
+
   docker-build:
     name: Docker Container Image Build
     runs-on: ubuntu-latest
@@ -152,3 +158,19 @@ jobs:
           file: airflow/Dockerfile
           push: false
 
+
+  airflow-dag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load the DAG in the project's Airflow image
+        run: |
+          docker run --rm -i --entrypoint python \
+            -v "$GITHUB_WORKSPACE:/project:ro" -w /project \
+            apache/airflow:3.1.0-python3.12 - <<'PY'
+          import runpy
+          dag = runpy.run_path("airflow/dags/olist_medallion_elt.py")["dag"]
+          assert dag.tasks and dag.max_active_runs == 1
+          print(dag.dag_id, len(dag.tasks), "tasks")
+          PY
