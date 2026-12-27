@@ -1,31 +1,3 @@
-# ==================================================================================================
-# CẤU HÌNH TRÍCH XUẤT DỮ LIỆU ETL (EXTRACT PIPELINE RULES)
-# --------------------------------------------------------------------------------------------------
-# THIẾT KẾ 3 CHẾ ĐỘ LẤY CỘT (COLUMN EXTRACTION MODES):
-# 1. all:      Lấy tất cả cột của bảng nguồn (Khi muốn lấy toàn bộ dữ liệu).
-#              Cú pháp:
-#                columns:
-#                  mode: all
-#
-# 2. selected: Chỉ lấy các cột được chỉ định (Khi chỉ cần một số cột).
-#              Cú pháp:
-#                columns:
-#                  mode: selected
-#                  list:
-#                    - column_name_1
-#                    - column_name_2
-#
-# 3. exclude:  Lấy tất cả trừ những cột không muốn lấy (Khi muốn bỏ một vài cột).
-#              Cú pháp:
-#                columns:
-#                  mode: exclude
-#                  list:
-#                    - unwanted_column_1
-# ==================================================================================================
-
-# --------------------------------------------------------------------------------------------------
-# BẢNG 1: CUSTOMERS (Khách hàng)
-# --------------------------------------------------------------------------------------------------
 customers:
   strategy: full
   target_table: olist_customers_dataset
@@ -38,9 +10,6 @@ customers:
     mode: all
   chunksize: 5000
 
-# --------------------------------------------------------------------------------------------------
-# BẢNG 2: ORDERS (Đơn hàng)
-# --------------------------------------------------------------------------------------------------
 orders:
   strategy: lookback_window
   target_table: olist_orders_dataset
@@ -56,9 +25,6 @@ orders:
     mode: all
   chunksize: 2500
 
-# --------------------------------------------------------------------------------------------------
-# BẢNG 3: ORDER_REVIEWS (Đánh giá đơn hàng)
-# --------------------------------------------------------------------------------------------------
 order_reviews:
   strategy: lookback_window
   target_table: olist_order_reviews_dataset
@@ -75,9 +41,6 @@ order_reviews:
     mode: all
   chunksize: 2500
 
-# --------------------------------------------------------------------------------------------------
-# BẢNG 4: ORDER_PAYMENTS (Thanh toán đơn hàng)
-# --------------------------------------------------------------------------------------------------
 order_payments:
   strategy: full
   target_table: olist_order_payments_dataset
@@ -91,9 +54,6 @@ order_payments:
     mode: all
   chunksize: 5000
 
-# --------------------------------------------------------------------------------------------------
-# BẢNG 5: ORDER_ITEMS (Chi tiết sản phẩm trong đơn)
-# --------------------------------------------------------------------------------------------------
 order_items:
   strategy: full
   target_table: olist_order_items_dataset
@@ -107,9 +67,6 @@ order_items:
     mode: all
   chunksize: 5000
 
-# --------------------------------------------------------------------------------------------------
-# BẢNG 6: PRODUCTS (Danh mục sản phẩm)
-# --------------------------------------------------------------------------------------------------
 products:
   strategy: full
   target_table: olist_products_dataset
@@ -122,9 +79,6 @@ products:
     mode: all
   chunksize: 5000
 
-# --------------------------------------------------------------------------------------------------
-# BẢNG 7: SELLERS (Người bán / Đối tác)
-# --------------------------------------------------------------------------------------------------
 sellers:
   strategy: full
   target_table: olist_sellers_dataset

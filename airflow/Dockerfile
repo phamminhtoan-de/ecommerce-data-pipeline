@@ -2,7 +2,6 @@ FROM apache/airflow:3.1.0-python3.12
 
 USER root
 
-# 1. Cài đặt Microsoft ODBC Driver 18 cho SQL Server trên Debian 12 (Bookworm)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     gnupg2 \
@@ -14,8 +13,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Tạo môi trường ảo độc lập (/opt/etl_venv) cho code ETL & dbt
-#    Tránh tuyệt đối xung đột thư viện giữa Airflow (constraints riêng) và dự án (pandas 3, SQLAlchemy 2.1, dbt)
 COPY requirements.txt /tmp/etl_requirements.txt
 RUN python3 -m venv /opt/etl_venv \
     && /opt/etl_venv/bin/pip install --no-cache-dir --upgrade pip \

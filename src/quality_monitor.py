@@ -160,7 +160,6 @@ def _resolve_failure_relation(node, failure_schema=None):
 
 
 def _read_test_artifacts(directory, layer=None):
-    """Reject incomplete and mixed dbt invocations before trusting their results."""
     directory = Path(directory)
     artifacts = []
     for filename in ("manifest.json", "run_results.json"):

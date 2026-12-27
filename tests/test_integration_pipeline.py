@@ -51,7 +51,6 @@ class TestIntegrationPipeline(unittest.TestCase):
         }
         patched_rules = {**EXTRACT_PIPELINE_RULES, "orders": orders_rule}
 
-        # Run 1: Mid-stream ChunkLoadError -> pipeline stops safely, sends alert, does NOT mark checkpoint COMPLETED
         with patch.object(main, "EXTRACT_PIPELINE_RULES", patched_rules), \
              patch.object(sys, "argv", ["main.py", "--table", "orders"]), \
              patch.object(main, "test_connections"), \
@@ -82,7 +81,6 @@ class TestIntegrationPipeline(unittest.TestCase):
         mock_mark_done_run1.assert_not_called()
         mock_alert_run1.assert_called_once()
 
-        # Run 2: Previous checkpoint is IN_PROGRESS -> worker builds >= inclusive resume query & completes run
         captured_queries = []
 
         def fake_extract_table(**kwargs):
@@ -254,7 +252,6 @@ class TestPostgresLiveIntegration(unittest.TestCase):
             self.assertIn("orders", active_checkpoints)
             self.assertEqual(active_checkpoints["orders"]["status"], "IN_PROGRESS")
 
-            # Resume run introduces a new source column 'loyalty_tier' -> schema evolution + completion
             resume_df = pd.DataFrame(
                 [
                     {
@@ -393,7 +390,6 @@ class TestPostgresLiveIntegration(unittest.TestCase):
             }
             (target_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
-            # Test Bronze warn collection -> Quality Gate should PASS
             bronze_run_results = {
                 "metadata": {"invocation_id": "dbt-test"},
                 "results": [
@@ -427,7 +423,6 @@ class TestPostgresLiveIntegration(unittest.TestCase):
             self.assertEqual(gate_bronze["error_rows"], 0)
             self.assertEqual(gate_bronze["warn_rows"], 1)
 
-            # Test Silver fail collection -> Quality Gate should FAIL and preserve 2 JSONB rows
             silver_run_results = {
                 "metadata": {"invocation_id": "dbt-test"},
                 "results": [
