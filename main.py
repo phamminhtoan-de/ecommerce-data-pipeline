@@ -73,6 +73,7 @@ def _save_validation_snapshots(run_id, source_baseline, pipeline_stats):
                 "source_row_count": base_info.get("source_row_count"),
                 "expected_extract_rows": base_info.get("expected_extract_rows"),
                 "expected_columns": list(base_info.get("expected_columns", [])),
+                "primary_keys": base_info.get("primary_keys", []),
                 "date_range": base_info.get("date_range"),
             },
             "stat": pipeline_stats.get(logical_name),

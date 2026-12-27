@@ -1,12 +1,6 @@
 from sqlalchemy import inspect, text
 
-from src.config.settings import (
-    EXTRACT_PIPELINE_RULES,
-    OLIST_7_TABLES,
-    TGT_DB_SCHEMA,
-    VALIDATE_SQL_PATH_BRONZE,
-    VALIDATE_SQL_PATH_SOURCE,
-)
+from src.config.settings import EXTRACT_PIPELINE_RULES, TGT_DB_SCHEMA, VALIDATE_SQL_PATH
 from src.core import get_logger, get_source_engine, get_target_engine
 from src.ingestion.extractor import build_dynamic_query, resolve_table_name
 from src.schema_manager import resolve_and_validate_columns
@@ -14,35 +8,36 @@ from src.schema_manager import resolve_and_validate_columns
 logger = get_logger(__name__)
 
 
-def parse_sql_statements(sql_text):
-    lines = [line for line in sql_text.splitlines() if not line.strip().startswith("--")]
-    return [s.strip() for s in "\n".join(lines).split(";") if s.strip()]
+def _audit_table(conn, template, schema, table_name, primary_keys, date_column=None):
+    quote = conn.dialect.identifier_preparer.quote_identifier
+    table = f"{quote(schema)}.{quote(table_name)}"
+    if primary_keys:
+        keys = [quote(key) for key in primary_keys]
+        query = template.format(
+            table=table,
+            keys=", ".join(keys),
+            null_condition=" OR ".join(f"{key} IS NULL" for key in keys),
+        )
+        counts = conn.execute(text(query)).mappings().one()
+        total_rows = int(counts["total_rows"])
+        if counts["null_rows"] or counts["duplicate_groups"]:
+            logger.warning(
+                f"{table}: {counts['null_rows']:,} dòng có khóa NULL, "
+                f"{counts['duplicate_groups']:,} nhóm khóa trùng lặp."
+            )
+    else:
+        total_rows = conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one()
 
-
-def _execute_validation_queries(conn, statements, strip_table_schema=False):
-    row_counts = {}
-    if len(statements) >= 1:
-        for row in conn.execute(text(statements[0])).mappings():
-            tbl = row.get("table_name", "")
-            key = tbl.split(".")[-1] if strip_table_schema else tbl
-            row_counts[key] = row.get("total_rows", 0)
-
-    pk_issues = []
-    if len(statements) >= 2:
-        for row in conn.execute(text(statements[1])).mappings():
-            if row.get("issue_count", 0) > 0:
-                pk_issues.append(dict(row))
-
-    date_ranges = {}
-    if len(statements) >= 3:
-        for row in conn.execute(text(statements[2])).mappings():
-            date_ranges[row["table_name"]] = {
-                "column": row.get("watermark_column"),
-                "min": str(row["min_date"])[:19] if row.get("min_date") else None,
-                "max": str(row["max_date"])[:19] if row.get("max_date") else None,
-            }
-
-    return row_counts, pk_issues, date_ranges
+    date_range = None
+    if date_column:
+        column = quote(date_column)
+        minimum, maximum = conn.execute(text(f"SELECT MIN({column}), MAX({column}) FROM {table}")).one()
+        date_range = {
+            "column": date_column,
+            "min": str(minimum)[:19] if minimum is not None else None,
+            "max": str(maximum)[:19] if maximum is not None else None,
+        }
+    return total_rows, date_range
 
 
 def measure_source_baseline(
@@ -58,10 +53,7 @@ def measure_source_baseline(
     watermark_states = watermark_states or {}
     in_progress_set = in_progress_tables or set()
 
-    if not VALIDATE_SQL_PATH_SOURCE.exists():
-        raise FileNotFoundError(f"Không tìm thấy file SQL chuẩn: {VALIDATE_SQL_PATH_SOURCE}")
-
-    statements = parse_sql_statements(VALIDATE_SQL_PATH_SOURCE.read_text(encoding="utf-8"))
+    template = VALIDATE_SQL_PATH.read_text(encoding="utf-8")
     source_baseline = {}
 
     with engine.connect() as conn:
@@ -70,28 +62,22 @@ def measure_source_baseline(
         except Exception:
             pass
 
-        row_counts, pk_issues, date_ranges = _execute_validation_queries(conn, statements)
-        if pk_issues:
-            logger.warning(f"Cảnh báo Baseline: phát hiện {len(pk_issues)} cảnh báo khóa chính tại nguồn: {pk_issues}")
-        else:
-            logger.info("Baseline Source: 0 lỗi khóa chính (NULL & Duplicate đều bằng 0).")
-
-        inspector = inspect(engine)
+        inspector = inspect(conn)
         existing_tables = set(inspector.get_table_names(schema=schema))
         target_set = set(target_tables) if target_tables is not None else None
 
-        for logical_name, candidates in OLIST_7_TABLES.items():
+        for logical_name, config in EXTRACT_PIPELINE_RULES.items():
             if target_set is not None and logical_name not in target_set:
                 continue
 
-            rule = dict(EXTRACT_PIPELINE_RULES.get(logical_name, {}))
+            rule = dict(config)
             rule["resume_in_progress"] = logical_name in in_progress_set
             strategy = str(rule.get("strategy", "full")).lower().strip()
             if strategy == "cancel":
                 logger.warning(f"Bỏ qua đo baseline bảng '{logical_name}' do strategy='cancel'.")
                 continue
 
-            actual_name = resolve_table_name(existing_tables, candidates)
+            actual_name = resolve_table_name(existing_tables, rule["candidates"])
             if not actual_name:
                 raise ValueError(f"Không tìm thấy bảng '{logical_name}' trên SQL Server!")
 
@@ -102,14 +88,11 @@ def measure_source_baseline(
                 rule=rule,
                 source_columns=source_columns_meta,
             )
-            expected_columns = list(resolved_cols)
-
-            expected_row_count = row_counts.get(actual_name)
-            if expected_row_count is None:
-                expected_row_count = conn.execute(
-                    text(f"SELECT COUNT(*) FROM [{schema}].[{actual_name}]")
-                ).scalar()
-
+            primary_keys = rule.get("primary_keys", [])
+            expected_row_count, date_range = _audit_table(
+                conn, template, schema, actual_name, primary_keys,
+                rule.get("watermark_column") if strategy == "full" else None,
+            )
             expected_extract_rows = expected_row_count
             if strategy != "full":
                 dyn_query = build_dynamic_query(
@@ -122,10 +105,9 @@ def measure_source_baseline(
                     resolved_columns=resolved_cols,
                     batch_time=batch_time,
                 )
-                if dyn_query:
-                    expected_extract_rows = conn.execute(
-                        text(f"SELECT COUNT(*) FROM ({dyn_query}) AS _sub")
-                    ).scalar()
+                if not dyn_query:
+                    raise ValueError(f"Không thể tạo truy vấn trích xuất cho '{logical_name}'.")
+                expected_extract_rows = conn.execute(text(f"SELECT COUNT(*) FROM ({dyn_query}) AS _sub")).scalar_one()
 
             source_baseline[logical_name] = {
                 "actual_table_name": actual_name,
@@ -134,14 +116,14 @@ def measure_source_baseline(
                 "source_row_count": expected_row_count,
                 "expected_extract_rows": expected_extract_rows,
                 "source_columns_meta": source_columns_meta,
-                "expected_columns": expected_columns,
-                "date_range": date_ranges.get(actual_name),
+                "expected_columns": resolved_cols,
+                "primary_keys": primary_keys,
+                "date_range": date_range,
             }
 
             logger.info(
-                f"Baseline '{logical_name:<14}' ({actual_name:<28}): "
-                f"tổng nguồn {expected_row_count:>7,} dòng | kỳ vọng trích xuất {expected_extract_rows:>7,} dòng | "
-                f"{len(expected_columns):>2} cột nguồn (+2 cột audit)"
+                f"Baseline '{logical_name}' ({actual_name}): tổng nguồn {expected_row_count:,} dòng, "
+                f"{len(resolved_cols)} cột nguồn (+2 cột audit)."
             )
 
     logger.info("=== ĐÃ LƯU THÀNH CÔNG THÔNG SỐ BASELINE VÀO BỘ NHỚ ===")
@@ -158,28 +140,10 @@ def validate_staging_against_baseline(
     tgt_engine = tgt_engine or get_target_engine()
     pipeline_stats = pipeline_stats or {}
     errors = []
-
-    if not VALIDATE_SQL_PATH_BRONZE.exists():
-        raise FileNotFoundError(f"Không tìm thấy file SQL kiểm định Bronze: {VALIDATE_SQL_PATH_BRONZE}")
-
-    content = VALIDATE_SQL_PATH_BRONZE.read_text(encoding="utf-8").replace("{schema}", tgt_schema)
-    statements = parse_sql_statements(content)
+    template = VALIDATE_SQL_PATH.read_text(encoding="utf-8")
 
     with tgt_engine.connect() as conn:
-        stg_row_counts, stg_pk_issues, stg_date_ranges = _execute_validation_queries(
-            conn, statements, strip_table_schema=True
-        )
-
-        if stg_pk_issues:
-            for issue in stg_pk_issues:
-                logger.warning(
-                    f"Kiểm toán Bronze ({issue['check_type']}): phát hiện {issue['issue_count']:,} dòng trong tầng Bronze "
-                    f"-> Dữ liệu được bảo toàn nguyên bản; dbt Silver sẽ tự động làm sạch & dedup."
-                )
-        else:
-            logger.info("Kiểm tra khóa chính tầng Bronze: 0 NULL & 0 trùng lặp trên toàn bộ 7 bảng.")
-
-        inspector = inspect(tgt_engine)
+        inspector = inspect(conn)
 
         for logical_name, base_info in source_baseline.items():
             strategy = base_info.get("strategy", "full")
@@ -190,10 +154,20 @@ def validate_staging_against_baseline(
             expected_source_rows = base_info["source_row_count"]
             expected_extract_rows = base_info.get("expected_extract_rows", expected_source_rows)
 
-            stg_rows = stg_row_counts.get(tbl_name)
-            if stg_rows is None:
-                stg_rows = conn.execute(text(f'SELECT COUNT(*) FROM "{tgt_schema}"."{tbl_name}";')).scalar()
+            stg_cols = {c["name"] for c in inspector.get_columns(tbl_name, schema=tgt_schema)}
+            expected_cols = set(base_info.get("expected_columns", [])) | {"_extracted_at", "_batch_id"}
+            missing_cols = sorted(expected_cols - stg_cols)
+            if missing_cols:
+                err = f"Thiếu cột Bronze ở bảng '{tgt_schema}.{tbl_name}': {missing_cols}"
+                errors.append(err)
+                logger.error(err)
+                continue
 
+            src_date = base_info.get("date_range") if strategy == "full" else None
+            primary_keys = base_info.get("primary_keys", EXTRACT_PIPELINE_RULES.get(logical_name, {}).get("primary_keys"))
+            stg_rows, stg_date = _audit_table(
+                conn, template, tgt_schema, tbl_name, primary_keys, src_date["column"] if src_date else None,
+            )
             loaded_rows = pipeline_stats.get(logical_name, {}).get("loaded_rows", 0)
             if logical_name in pipeline_stats and strategy == "full" and loaded_rows != stg_rows:
                 err = (
@@ -234,17 +208,7 @@ def validate_staging_against_baseline(
                 else:
                     logger.info(f"Khớp số dòng bảng '{logical_name}': 100% ({loaded_rows:,} dòng).")
 
-            stg_cols = {c["name"] for c in inspector.get_columns(tbl_name, schema=tgt_schema)}
-            expected_cols = set(base_info.get("expected_columns", [])) | {"_extracted_at", "_batch_id"}
-            missing_cols = sorted(expected_cols - stg_cols)
-            if missing_cols:
-                err = f"Thiếu cột Bronze ở bảng '{tgt_schema}.{tbl_name}': {missing_cols}"
-                errors.append(err)
-                logger.error(err)
-
-            src_date = base_info.get("date_range")
-            stg_date = stg_date_ranges.get(tbl_name)
-            if strategy == "full" and src_date and stg_date:
+            if src_date:
                 if src_date["min"] != stg_date["min"] or src_date["max"] != stg_date["max"]:
                     err = (
                         f"Lệch mốc thời gian bảng '{logical_name}' ({src_date['column']}): "
@@ -271,5 +235,5 @@ def validate_staging_against_baseline(
         logger.error(summary_err)
         raise ValueError(summary_err)
 
-    logger.info("=== Đối chiếu thành công: dữ liệu đã nạp an toàn vào Bronze và khớp 100% với Baseline! ===")
+    logger.info("=== Hoàn tất các bước đối chiếu Bronze với baseline. ===")
     return True

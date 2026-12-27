@@ -7,8 +7,7 @@ import yaml
 BASE_DIR = Path(__file__).resolve().parents[2]
 
 LOGS_DIR = BASE_DIR / "logs"
-VALIDATE_SQL_PATH_SOURCE = BASE_DIR / "sql" / "source" / "validate_source.sql"
-VALIDATE_SQL_PATH_BRONZE = BASE_DIR / "sql" / "bronze" / "validate_bronze.sql"
+VALIDATE_SQL_PATH = BASE_DIR / "sql" / "validate_table.sql"
 BRONZE_DDL_SQL_PATH = BASE_DIR / "sql" / "bronze" / "bronze_ddl.sql"
 
 LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -75,6 +74,4 @@ TGT_SQLALCHEMY_URI = (
 EXTRACT_RULES_FILE = Path(__file__).resolve().parent / "extract_rules.yaml"
 with open(EXTRACT_RULES_FILE, "r", encoding="utf-8") as f:
     EXTRACT_PIPELINE_RULES = yaml.safe_load(f)
-
-OLIST_7_TABLES = {k: v["candidates"] for k, v in EXTRACT_PIPELINE_RULES.items()}
 
