@@ -11,6 +11,15 @@ from src.schema_manager import parse_columns_config
 logger = get_logger(__name__)
 
 
+def _quote_mssql_identifier(name):
+    if name is None:
+        raise ValueError("Tên định danh SQL Server không được để trống.")
+    text_name = str(name).strip()
+    if not text_name:
+        raise ValueError("Tên định danh SQL Server không được rỗng.")
+    return f"[{text_name.replace(']', ']]')}]"
+
+
 def _format_batch_cutoff(batch_time):
     if isinstance(batch_time, datetime):
         if batch_time.tzinfo is not None:
@@ -32,7 +41,7 @@ def resolve_table_name(db_tables, candidates):
     return None
 
 
-def build_dynamic_query(
+def build_extract_query(
     logical_name,
     sql_table_name,
     rule,
@@ -45,26 +54,35 @@ def build_dynamic_query(
     strategy = rule.get("strategy")
     if not strategy:
         logger.error(f"Bảng '{logical_name}' lỗi cấu hình: thiếu 'strategy' trong YAML -> Hủy trích xuất.")
-        return None
+        return None, {}
 
     strategy = str(strategy).lower().strip()
     if strategy == "cancel":
         logger.warning(f"Bảng '{logical_name}' có chế độ trích xuất 'CANCEL' -> Hủy trích xuất.")
-        return None
+        return None, {}
 
     if resolved_columns:
-        cols_str = ", ".join(f"[{c.strip()}]" for c in resolved_columns)
+        cols_str = ", ".join(_quote_mssql_identifier(c) for c in resolved_columns)
     else:
         mode, col_list = parse_columns_config(rule)
-        cols_str = ", ".join(f"[{c.strip()}]" for c in col_list) if mode == "selected" and col_list else "*"
+        cols_str = (
+            ", ".join(_quote_mssql_identifier(c) for c in col_list)
+            if mode == "selected" and col_list
+            else "*"
+        )
 
-    base_query = f"SELECT {cols_str} FROM [{schema}].[{sql_table_name}]"
+    base_query = f"SELECT {cols_str} FROM {_quote_mssql_identifier(schema)}.{_quote_mssql_identifier(sql_table_name)}"
     if strategy == "full":
         logger.info(f"Bảng '{logical_name}' dùng chế độ trích xuất: FULL")
-        return base_query
+        return base_query, {}
 
     col = rule.get("watermark_column")
-    cutoff_filter = f" AND [{col}] <= '{_format_batch_cutoff(batch_time)}'" if batch_time and col else ""
+    params = {}
+    cutoff_filter = ""
+    if batch_time and col:
+        quoted_col = _quote_mssql_identifier(col)
+        params["batch_cutoff"] = _format_batch_cutoff(batch_time)
+        cutoff_filter = f" AND {quoted_col} <= :batch_cutoff"
 
     if strategy == "watermark":
         if not col:
@@ -72,7 +90,7 @@ def build_dynamic_query(
                 f"Bảng '{logical_name}' lỗi Watermark: thiếu cấu hình 'watermark_column' "
                 f"-> Hủy trích xuất để bảo vệ dữ liệu."
             )
-            return None
+            return None, {}
 
         mark = last_watermark or rule.get("default_start_watermark")
         if not mark:
@@ -80,11 +98,15 @@ def build_dynamic_query(
                 f"Bảng '{logical_name}' lỗi Watermark: thiếu 'default_start_watermark' và chưa có 'last_watermark' "
                 f"-> Hủy trích xuất."
             )
-            return None
+            return None, {}
 
         op = ">=" if rule.get("resume_in_progress") else ">"
-        where_filter = f"[{col}] {op} '{mark}'{cutoff_filter}"
-        logger.info(f"Bảng '{logical_name}' dùng chế độ trích xuất: WATERMARK ({where_filter})")
+        params["watermark"] = str(mark)
+        where_filter = f"{_quote_mssql_identifier(col)} {op} :watermark{cutoff_filter}"
+        logger.info(
+            f"Bảng '{logical_name}' dùng chế độ trích xuất: WATERMARK "
+            f"(op={op}, watermark={mark}, cutoff={params.get('batch_cutoff')})"
+        )
 
     elif strategy == "lookback_window":
         if not col:
@@ -92,7 +114,7 @@ def build_dynamic_query(
                 f"Bảng '{logical_name}' lỗi Lookback: thiếu cấu hình 'watermark_column' "
                 f"-> Hủy trích xuất để bảo vệ dữ liệu."
             )
-            return None
+            return None, {}
 
         mark = last_watermark or rule.get("default_start_watermark")
         if not mark:
@@ -100,7 +122,7 @@ def build_dynamic_query(
                 f"Bảng '{logical_name}' lỗi Lookback: thiếu 'default_start_watermark' và chưa có 'last_watermark' "
                 f"-> Hủy trích xuất."
             )
-            return None
+            return None, {}
 
         days = rule.get("lookback_days")
         if days is None:
@@ -108,19 +130,24 @@ def build_dynamic_query(
                 f"Bảng '{logical_name}' lỗi Lookback: thiếu cấu hình 'lookback_days' "
                 f"-> Hủy trích xuất."
             )
-            return None
+            return None, {}
 
         try:
             dt = datetime.fromisoformat(str(mark)[:19])
             adjusted_mark = (dt - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
-            where_filter = f"[{col}] > '{adjusted_mark}'{cutoff_filter}"
-            logger.info(f"Bảng '{logical_name}' dùng chế độ trích xuất: LOOKBACK ({where_filter})")
-        except Exception as e:
+        except Exception as exc:
             logger.error(
-                f"Bảng '{logical_name}' lỗi Lookback: không parse được mốc thời gian '{mark}' ({e}) "
+                f"Bảng '{logical_name}' lỗi Lookback: không parse được mốc thời gian '{mark}' ({exc}) "
                 f"-> Hủy trích xuất."
             )
-            return None
+            return None, {}
+
+        params["watermark"] = adjusted_mark
+        where_filter = f"{_quote_mssql_identifier(col)} > :watermark{cutoff_filter}"
+        logger.info(
+            f"Bảng '{logical_name}' dùng chế độ trích xuất: LOOKBACK "
+            f"(watermark={adjusted_mark}, cutoff={params.get('batch_cutoff')})"
+        )
 
     elif strategy == "date_range":
         start_d = rule.get("start_date")
@@ -130,8 +157,11 @@ def build_dynamic_query(
                 f"Bảng '{logical_name}' lỗi Date Range: thiếu 'watermark_column', 'start_date' hoặc 'end_date' "
                 f"-> Hủy trích xuất."
             )
-            return None
-        where_filter = f"[{col}] >= '{start_d}' AND [{col}] < '{end_d}'"
+            return None, {}
+        quoted_col = _quote_mssql_identifier(col)
+        params["start_date"] = str(start_d)
+        params["end_date"] = str(end_d)
+        where_filter = f"{quoted_col} >= :start_date AND {quoted_col} < :end_date"
         logger.info(f"Bảng '{logical_name}' dùng chế độ trích xuất: DATE_RANGE ({start_d} -> {end_d})")
 
     else:
@@ -139,21 +169,21 @@ def build_dynamic_query(
             f"Bảng '{logical_name}' lỗi Strategy: chiến lược '{strategy}' không được hỗ trợ "
             f"-> Hủy trích xuất."
         )
-        return None
+        return None, {}
 
     query = f"{base_query} WHERE {where_filter}"
 
     if include_order_by and col:
-        order_cols = [f"[{col}] ASC"]
+        order_cols = [f"{_quote_mssql_identifier(col)} ASC"]
         for pk in (rule.get("primary_keys") or []):
             if pk != col and (not resolved_columns or pk in resolved_columns):
-                order_cols.append(f"[{pk}] ASC")
+                order_cols.append(f"{_quote_mssql_identifier(pk)} ASC")
         query = f"{query} ORDER BY {', '.join(order_cols)}"
 
-    return query
+    return query, params
 
 
-def extract_table(
+def extract_table_chunks(
     logical_name,
     sql_table_name,
     rule,
@@ -162,6 +192,7 @@ def extract_table(
     batch_id,
     last_watermark=None,
     query_str=None,
+    query_params=None,
     schema="dbo",
 ):
     chunksize = rule.get("chunksize")
@@ -170,7 +201,7 @@ def extract_table(
         return
 
     if query_str is None:
-        query_str = build_dynamic_query(logical_name, sql_table_name, rule, last_watermark, schema)
+        query_str, query_params = build_extract_query(logical_name, sql_table_name, rule, last_watermark, schema)
 
     if not query_str:
         logger.warning(f"Bỏ qua trích xuất bảng '{logical_name}' (không có câu truy vấn).")
@@ -179,6 +210,7 @@ def extract_table(
     import pandas as pd
 
     query = text(query_str)
+    bound_params = query_params or {}
     total_rows = 0
     chunk_idx = 0
     col_count = 0
@@ -192,11 +224,15 @@ def extract_table(
 
     try:
         with engine.connect().execution_options(stream_results=True) as conn:
-            try:
+            if conn.dialect.name == "mssql":
                 conn.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;"))
-            except Exception:
-                pass
-            reader = pd.read_sql(query, conn, chunksize=chunksize, dtype_backend="numpy_nullable")
+            reader = pd.read_sql(
+                query,
+                conn,
+                params=bound_params,
+                chunksize=chunksize,
+                dtype_backend="numpy_nullable",
+            )
             t0 = time.time()
             for chunk in reader:
                 extract_duration += time.time() - t0
@@ -212,11 +248,18 @@ def extract_table(
                 chunk["_extracted_at"] = extracted_at_val
                 chunk["_batch_id"] = batch_id
 
-                logger.debug(f"Extract chunk #{chunk_idx} '{logical_name}': {len(chunk):,} dòng")
+                if chunk_idx == 1 or chunk_idx % 10 == 0:
+                    logger.debug(
+                        f"Extract chunk #{chunk_idx} '{logical_name}': "
+                        f"{len(chunk):,} dòng (lũy kế {total_rows:,} dòng)"
+                    )
                 yield chunk
                 t0 = time.time()
-    except Exception as e:
-        logger.error(f"Lỗi trích xuất bảng '{logical_name}': {e}. Rollback bảng này và đánh dấu FAILED!")
+    except Exception:
+        logger.exception(
+            f"Lỗi trích xuất bảng '{logical_name}' "
+            f"(batch_id={batch_id}, chunk={chunk_idx}, rows={total_rows:,})"
+        )
         raise
 
     speed = (total_rows / extract_duration) if extract_duration > 0 else 0
