@@ -155,7 +155,7 @@ def _build_bronze_stage():
         for table_name in BRONZE_TABLES:
             BashOperator(
                 task_id=f"bronze_{table_name}",
-                bash_command=f'{ETL_PYTHON} main.py --table {table_name} --skip-validate --run-id "{{{{ run_id }}}}"',
+                bash_command=f'{ETL_PYTHON} main.py --skip-init-schema --table {table_name} --skip-validate --run-id "{{{{ run_id }}}}"',
                 cwd=PROJECT_DIR,
                 retries=2,
                 retry_delay=timedelta(minutes=1),

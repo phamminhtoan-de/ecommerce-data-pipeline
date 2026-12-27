@@ -135,6 +135,11 @@ def _parse_cli_args(argv=None):
         help="Khởi tạo trước schema Bronze và bảng metadata (chạy độc lập hoặc cùng --preflight)",
     )
     parser.add_argument(
+        "--skip-init-schema",
+        action="store_true",
+        help="Dùng khi task --init-schema đã chuẩn bị Bronze và checkpoint trước khi nạp",
+    )
+    parser.add_argument(
         "--skip-validate",
         action="store_true",
         help="Bỏ qua bước đối chiếu Bronze trong tiến trình EL để chạy ở task validate riêng",
@@ -328,8 +333,9 @@ def _run_bronze_pipeline(args, target_tables):
         tgt_engine = get_target_engine()
         src_engine = get_source_engine()
 
-        init_bronze_schema(tgt_engine, target_schema=target_schema)
-        init_checkpoint_manager(tgt_engine)
+        if not args.skip_init_schema:
+            init_bronze_schema(tgt_engine, target_schema=target_schema)
+            init_checkpoint_manager(tgt_engine)
         active_checkpoints = get_active_checkpoints(tgt_engine)
         in_progress_tables = {
             name for name, cp in active_checkpoints.items()

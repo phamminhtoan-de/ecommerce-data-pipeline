@@ -130,7 +130,7 @@ class TestAirflowOrchestration(unittest.TestCase):
             "--preflight-source",
             "--preflight-target",
             "--init-schema",
-            "--table {table_name} --skip-validate --run-id",
+            "--skip-init-schema --table {table_name} --skip-validate --run-id",
             "--validate-only --run-id",
             "--target-path /tmp/dbt_{model_name}",
             "--select source:* --target-path {TEST_ROOT}/dbt_test_bronze_source",
