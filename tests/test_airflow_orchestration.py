@@ -211,7 +211,7 @@ class TestAirflowOrchestration(unittest.TestCase):
         mock_init_schema.assert_called_once()
         mock_init_ckpt.assert_called_once()
         mock_init_mon.assert_called_once()
-        mock_get_wm.assert_called_once()
+        mock_get_wm.assert_not_called()
         mock_dispose.assert_called_once_with(source=True, target=True)
 
     def test_main_single_table_flag_filters_execution(self):
@@ -278,7 +278,7 @@ class TestAirflowOrchestration(unittest.TestCase):
         mock_init_schema.assert_called_once()
         mock_init_ckpt.assert_called_once()
         mock_init_mon.assert_called_once()
-        mock_get_wm.assert_called_once()
+        mock_get_wm.assert_not_called()
         mock_dispose.assert_called_once_with(source=False, target=True)
 
     def test_main_monitoring_collect_errors_and_quality_gate_cli(self):

@@ -109,7 +109,6 @@ def _init_all_schemas(tgt_engine, target_schema=TGT_DB_SCHEMA):
     init_bronze_schema(tgt_engine, target_schema=target_schema)
     init_checkpoint_manager(tgt_engine)
     init_monitoring_schema(tgt_engine)
-    get_watermark_states(tgt_engine, tgt_schema=target_schema)
 
 
 def _run_cli_action(error_prefix, action, dispose_source=False, dispose_target=False, alert_on_error=True):
@@ -333,7 +332,8 @@ def _run_bronze_pipeline(args, target_tables):
         init_checkpoint_manager(tgt_engine)
         active_checkpoints = get_active_checkpoints(tgt_engine)
         in_progress_tables = {
-            name for name, cp in active_checkpoints.items() if cp.get("status") == "IN_PROGRESS"
+            name for name, cp in active_checkpoints.items()
+            if name in expected_tables and cp.get("status") == "IN_PROGRESS"
         }
         if in_progress_tables:
             logger.warning(
@@ -341,7 +341,7 @@ def _run_bronze_pipeline(args, target_tables):
                 f"-> Kích hoạt chế độ resume (>= watermark)..."
             )
 
-        watermark_states = get_watermark_states(tgt_engine, tgt_schema=target_schema)
+        watermark_states = get_watermark_states(tgt_engine, tgt_schema=target_schema, target_tables=expected_tables)
         source_baseline = measure_source_baseline(
             watermark_states=watermark_states,
             batch_time=batch_time,

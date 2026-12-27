@@ -8,7 +8,6 @@ from src.config.settings import TGT_DB_SCHEMA
 from src.core import get_logger
 from src.schema_manager import sync_target_schema_evolution
 from src.state_store import (
-    init_checkpoint_manager,
     record_chunk_checkpoint_in_tx,
     reset_table_checkpoint_for_new_batch,
     upsert_watermark_state,
@@ -53,9 +52,6 @@ def stream_load_table_to_postgres(
     norm_strategy = str(strategy).lower().strip()
     rule = rule or {}
     watermark_column = rule.get("watermark_column")
-
-    with tgt_engine.begin() as conn:
-        conn.execute(text(f'CREATE SCHEMA IF NOT EXISTS "{tgt_schema}";'))
 
     if norm_strategy == "full":
         last_batch_id = batch_id
@@ -103,7 +99,6 @@ def stream_load_table_to_postgres(
 
     batch_idx = 0
     last_checkpoint_wm = None
-    init_checkpoint_manager(tgt_engine)
     if logical_name and not rule.get("resume_in_progress"):
         reset_table_checkpoint_for_new_batch(
             tgt_engine,

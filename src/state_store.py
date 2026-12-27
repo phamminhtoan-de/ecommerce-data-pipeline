@@ -46,7 +46,6 @@ def init_checkpoint_manager(tgt_engine):
 
 
 def get_active_checkpoints(tgt_engine):
-    init_checkpoint_manager(tgt_engine)
     checkpoints = {}
     try:
         with tgt_engine.connect() as conn:
@@ -139,7 +138,6 @@ def record_chunk_checkpoint_in_tx(
 
 
 def reset_table_checkpoint_for_new_batch(tgt_engine, logical_name, target_table, watermark_col, batch_id):
-    init_checkpoint_manager(tgt_engine)
     with tgt_engine.begin() as conn:
         conn.execute(
             text(
@@ -165,7 +163,6 @@ def reset_table_checkpoint_for_new_batch(tgt_engine, logical_name, target_table,
 
 
 def mark_all_checkpoints_completed(tgt_engine, pipeline_stats, batch_id):
-    init_checkpoint_manager(tgt_engine)
     with tgt_engine.begin() as conn:
         for logical_name, stat in pipeline_stats.items():
             if stat.get("status") == "SUCCESS":
@@ -184,7 +181,13 @@ def mark_all_checkpoints_completed(tgt_engine, pipeline_stats, batch_id):
     logger.info(f"Đã đánh dấu checkpoint COMPLETED cho batch '{batch_id}'.")
 
 
-def get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA):
+def get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA, target_tables=None):
+    rules = {
+        name: rule for name, rule in EXTRACT_PIPELINE_RULES.items()
+        if rule.get("watermark_column") and (target_tables is None or name in target_tables)
+    }
+    if not rules:
+        return {}
     watermark_states = {}
     try:
         with tgt_engine.connect() as conn:
@@ -192,13 +195,13 @@ def get_watermark_states(tgt_engine, tgt_schema=TGT_DB_SCHEMA):
                 text(f'SELECT logical_name, last_watermark FROM "{tgt_schema}"."_etl_watermarks";')
             ).mappings()
             for row in rows:
-                if row.get("last_watermark") is not None:
+                if row["logical_name"] in rules and row.get("last_watermark") is not None:
                     watermark_states[row["logical_name"]] = str(row["last_watermark"])[:19]
 
-            for logical_name, rule in EXTRACT_PIPELINE_RULES.items():
-                wm_col = rule.get("watermark_column")
+            for logical_name, rule in rules.items():
+                wm_col = rule["watermark_column"]
                 target_table = rule.get("target_table")
-                if not wm_col or not target_table or logical_name in watermark_states:
+                if not target_table or logical_name in watermark_states:
                     continue
 
                 max_val = conn.execute(
