@@ -96,7 +96,6 @@ def measure_source_baseline(
                 raise ValueError(f"Không tìm thấy bảng '{logical_name}' trên SQL Server!")
 
             source_columns_meta = inspector.get_columns(actual_name, schema=schema)
-            source_cols = [c["name"] for c in source_columns_meta]
             resolved_cols, _ = resolve_and_validate_columns(
                 logical_name=logical_name,
                 actual_table_name=actual_name,
@@ -134,11 +133,8 @@ def measure_source_baseline(
                 "strategy": strategy,
                 "source_row_count": expected_row_count,
                 "expected_extract_rows": expected_extract_rows,
-                "source_columns": source_cols,
                 "source_columns_meta": source_columns_meta,
                 "expected_columns": expected_columns,
-                "source_col_count": len(source_cols),
-                "expected_col_count": len(expected_columns) + 2,
                 "date_range": date_ranges.get(actual_name),
             }
 

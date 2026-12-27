@@ -248,7 +248,6 @@ def load_single_table(
             "loaded_rows": cle.committed_rows,
             "elapsed_sec": round(elapsed, 2),
             "status": f"FAILED_AT_CHUNK_{cle.batch_idx} ({cle.original_error})",
-            "last_checkpoint": str(cle.last_checkpoint_wm)[:19] if cle.last_checkpoint_wm else None,
         }
     except Exception as e:
         elapsed = time.time() - t0

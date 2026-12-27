@@ -49,11 +49,11 @@ class TestSchemaContractAndEvolution(unittest.TestCase):
         self.assertNotIn("customer_id", resolved_cols)
 
     def test_map_source_type_to_postgres(self):
-        self.assertEqual(map_source_type_to_postgres("id", {"type": "BIGINT"}), "BIGINT")
-        self.assertEqual(map_source_type_to_postgres("qty", {"type": "INT"}), "INTEGER")
-        self.assertEqual(map_source_type_to_postgres("price", {"type": "DECIMAL(10, 2)"}), "NUMERIC")
-        self.assertEqual(map_source_type_to_postgres("ts", {"type": "DATETIME2"}), "TIMESTAMP")
-        self.assertEqual(map_source_type_to_postgres("active", {"type": "BIT"}), "BOOLEAN")
+        self.assertEqual(map_source_type_to_postgres({"type": "BIGINT"}), "BIGINT")
+        self.assertEqual(map_source_type_to_postgres({"type": "INT"}), "INTEGER")
+        self.assertEqual(map_source_type_to_postgres({"type": "DECIMAL(10, 2)"}), "NUMERIC")
+        self.assertEqual(map_source_type_to_postgres({"type": "DATETIME2"}), "TIMESTAMP")
+        self.assertEqual(map_source_type_to_postgres({"type": "BIT"}), "BOOLEAN")
 
 
 if __name__ == "__main__":

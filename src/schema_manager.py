@@ -136,7 +136,7 @@ def resolve_and_validate_columns(logical_name, actual_table_name, rule, source_c
     return resolved_cols, mode
 
 
-def map_source_type_to_postgres(col_name, col_meta):
+def map_source_type_to_postgres(col_meta):
     if not col_meta:
         return "TEXT"
 
@@ -185,7 +185,7 @@ def sync_target_schema_evolution(tgt_engine, tgt_schema, target_table, chunk_col
         elif col == "_batch_id":
             pg_type = "VARCHAR(64)"
         else:
-            pg_type = map_source_type_to_postgres(col, source_meta_lookup.get(col_lower, {}))
+            pg_type = map_source_type_to_postgres(source_meta_lookup.get(col_lower))
         columns_to_add.append((col, pg_type))
         existing_tgt_cols.add(col_lower)
 
