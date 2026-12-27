@@ -13,20 +13,20 @@ import main
 import src.state_store as state_mod
 from src.config.settings import EXTRACT_PIPELINE_RULES
 from src.core import get_target_engine
-from src.ingestion.loader import ChunkLoadError, stream_load_table_to_postgres
+from src.ingestion.loader import ChunkLoadError, load_table_chunks
 from src.quality_monitor import (
-    collect_dbt_errors,
-    evaluate_quality_gate,
+    enforce_quality_gate,
     infer_layer,
     infer_table_name,
     infer_test_info,
     normalize_failure_row,
+    sync_dbt_errors,
 )
-from src.schema_manager import init_bronze_schema, sync_target_schema_evolution
+from src.schema_manager import add_missing_target_columns, init_bronze_schema
 from src.state_store import (
-    get_active_checkpoints,
-    init_checkpoint_manager,
-    mark_all_checkpoints_completed,
+    fetch_checkpoints,
+    init_checkpoint_schema,
+    mark_checkpoints_completed,
     save_pipeline_run_history,
 )
 
@@ -53,18 +53,18 @@ class TestIntegrationPipeline(unittest.TestCase):
 
         with patch.object(main, "EXTRACT_PIPELINE_RULES", patched_rules), \
              patch.object(sys, "argv", ["main.py", "--table", "orders"]), \
-             patch.object(main, "test_connections"), \
+             patch.object(main, "check_db_connections"), \
              patch.object(main, "get_source_engine"), \
              patch.object(main, "get_target_engine"), \
              patch.object(main, "init_bronze_schema"), \
-             patch.object(main, "init_checkpoint_manager"), \
-             patch.object(main, "get_active_checkpoints", return_value={}), \
-             patch.object(main, "get_watermark_states", return_value={"orders": "2018-01-01 00:00:00"}), \
+             patch.object(main, "init_checkpoint_schema"), \
+             patch.object(main, "fetch_checkpoints", return_value={}), \
+             patch.object(main, "fetch_watermarks", return_value={"orders": "2018-01-01 00:00:00"}), \
              patch.object(main, "measure_source_baseline", return_value=fake_baseline), \
-             patch.object(main, "extract_table", return_value=iter([])), \
+             patch.object(main, "extract_table_chunks", return_value=iter([])), \
              patch.object(
                  main,
-                 "load_single_table",
+                 "load_table",
                  side_effect=ChunkLoadError(
                      "Simulated chunk 2 failure",
                      batch_idx=2,
@@ -72,7 +72,7 @@ class TestIntegrationPipeline(unittest.TestCase):
                      last_checkpoint_wm="2018-01-01 00:00:00",
                  ),
              ), \
-             patch.object(main, "mark_all_checkpoints_completed") as mock_mark_done_run1, \
+             patch.object(main, "mark_checkpoints_completed") as mock_mark_done_run1, \
              patch.object(main, "send_alert_webhook") as mock_alert_run1:
             with self.assertRaises(SystemExit) as ctx:
                 main.main()
@@ -82,9 +82,11 @@ class TestIntegrationPipeline(unittest.TestCase):
         mock_alert_run1.assert_called_once()
 
         captured_queries = []
+        captured_params = []
 
-        def fake_extract_table(**kwargs):
+        def fake_extract_table_chunks(**kwargs):
             captured_queries.append(kwargs.get("query_str", ""))
+            captured_params.append(kwargs.get("query_params", {}))
             return iter([])
 
         success_stat = {
@@ -97,27 +99,28 @@ class TestIntegrationPipeline(unittest.TestCase):
 
         with patch.object(main, "EXTRACT_PIPELINE_RULES", patched_rules), \
              patch.object(sys, "argv", ["main.py", "--table", "orders"]), \
-             patch.object(main, "test_connections"), \
+             patch.object(main, "check_db_connections"), \
              patch.object(main, "get_source_engine"), \
              patch.object(main, "get_target_engine"), \
              patch.object(main, "init_bronze_schema"), \
-             patch.object(main, "init_checkpoint_manager"), \
+             patch.object(main, "init_checkpoint_schema"), \
              patch.object(
                  main,
-                 "get_active_checkpoints",
+                 "fetch_checkpoints",
                  return_value={"orders": {"status": "IN_PROGRESS", "last_chunk_index": 1}},
              ), \
-             patch.object(main, "get_watermark_states", return_value={"orders": "2018-01-01 00:00:00"}), \
+             patch.object(main, "fetch_watermarks", return_value={"orders": "2018-01-01 00:00:00"}), \
              patch.object(main, "measure_source_baseline", return_value=fake_baseline), \
-             patch.object(main, "extract_table", side_effect=fake_extract_table), \
-             patch.object(main, "load_single_table", return_value=success_stat), \
-             patch.object(main, "validate_staging_against_baseline") as mock_validate_run2, \
-             patch.object(main, "mark_all_checkpoints_completed") as mock_mark_done_run2, \
+             patch.object(main, "extract_table_chunks", side_effect=fake_extract_table_chunks), \
+             patch.object(main, "load_table", return_value=success_stat), \
+             patch.object(main, "validate_bronze_against_baseline") as mock_validate_run2, \
+             patch.object(main, "mark_checkpoints_completed") as mock_mark_done_run2, \
              patch.object(main, "save_pipeline_run_history") as mock_history_run2:
             main.main()
 
         self.assertEqual(len(captured_queries), 1)
-        self.assertIn("[order_purchase_timestamp] >= '2018-01-01 00:00:00'", captured_queries[0])
+        self.assertIn("[order_purchase_timestamp] >= :watermark", captured_queries[0])
+        self.assertEqual(captured_params[0].get("watermark"), "2018-01-01 00:00:00")
         mock_validate_run2.assert_called_once()
         mock_mark_done_run2.assert_called_once()
         mock_history_run2.assert_called_once()
@@ -176,8 +179,9 @@ class TestPostgresLiveIntegration(unittest.TestCase):
     FAILURE_SCHEMA = "test_int_failures"
 
     def setUp(self):
-        self.engine = get_target_engine()
+        self.engine = None
         try:
+            self.engine = get_target_engine()
             with self.engine.begin() as conn:
                 conn.execute(text("SELECT 1;"))
                 for schema in (self.BRONZE_SCHEMA, self.META_SCHEMA, self.MONITORING_SCHEMA, self.FAILURE_SCHEMA):
@@ -229,10 +233,10 @@ class TestPostgresLiveIntegration(unittest.TestCase):
             raise RuntimeError("Simulated mid-stream crash on chunk 2")
 
         with patch.object(state_mod, "CHECKPOINT_SCHEMA", self.META_SCHEMA):
-            init_checkpoint_manager(self.engine)
+            init_checkpoint_schema(self.engine)
 
             with self.assertRaises(ChunkLoadError):
-                stream_load_table_to_postgres(
+                load_table_chunks(
                     failing_chunk_stream(),
                     table_name="olist_orders_dataset",
                     strategy="watermark",
@@ -248,7 +252,7 @@ class TestPostgresLiveIntegration(unittest.TestCase):
                 ).scalar()
             self.assertEqual(committed_rows, 2)
 
-            active_checkpoints = get_active_checkpoints(self.engine)
+            active_checkpoints = fetch_checkpoints(self.engine)
             self.assertIn("orders", active_checkpoints)
             self.assertEqual(active_checkpoints["orders"]["status"], "IN_PROGRESS")
 
@@ -265,7 +269,7 @@ class TestPostgresLiveIntegration(unittest.TestCase):
                     }
                 ]
             )
-            sync_target_schema_evolution(
+            add_missing_target_columns(
                 tgt_engine=self.engine,
                 tgt_schema=self.BRONZE_SCHEMA,
                 target_table="olist_orders_dataset",
@@ -276,7 +280,7 @@ class TestPostgresLiveIntegration(unittest.TestCase):
             def resume_chunk_stream():
                 yield resume_df
 
-            loaded_rows = stream_load_table_to_postgres(
+            loaded_rows = load_table_chunks(
                 resume_chunk_stream(),
                 table_name="olist_orders_dataset",
                 strategy="watermark",
@@ -303,8 +307,8 @@ class TestPostgresLiveIntegration(unittest.TestCase):
                     "status": "SUCCESS",
                 }
             }
-            mark_all_checkpoints_completed(self.engine, pipeline_stats=pipeline_stats, batch_id="batch_int_002")
-            completed_checkpoints = get_active_checkpoints(self.engine)
+            mark_checkpoints_completed(self.engine, pipeline_stats=pipeline_stats, batch_id="batch_int_002")
+            completed_checkpoints = fetch_checkpoints(self.engine)
             self.assertIn("orders", completed_checkpoints)
             self.assertEqual(completed_checkpoints["orders"]["status"], "COMPLETED")
             self.assertEqual(completed_checkpoints["orders"]["committed_rows"], 3)
@@ -386,7 +390,7 @@ class TestPostgresLiveIntegration(unittest.TestCase):
                         "test_metadata": {"name": "not_null", "kwargs": {"column_name": "customer_id"}},
                         "refs": [{"name": "stg_orders"}],
                     },
-                }
+                },
             }
             (target_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
@@ -398,11 +402,11 @@ class TestPostgresLiveIntegration(unittest.TestCase):
                         "status": "warn",
                         "failures": 1,
                     }
-                ]
+                ],
             }
             (target_dir / "run_results.json").write_text(json.dumps(bronze_run_results), encoding="utf-8")
 
-            bronze_stats = collect_dbt_errors(
+            bronze_stats = sync_dbt_errors(
                 target_dirs=[target_dir],
                 run_id="run_int_001",
                 layer="bronze",
@@ -413,7 +417,7 @@ class TestPostgresLiveIntegration(unittest.TestCase):
             self.assertEqual(bronze_stats["total_error_rows"], 1)
             self.assertEqual(bronze_stats["warn_tests_count"], 1)
 
-            gate_bronze = evaluate_quality_gate(
+            gate_bronze = enforce_quality_gate(
                 run_id="run_int_001",
                 layer="bronze",
                 target_dirs=[target_dir],
@@ -431,11 +435,11 @@ class TestPostgresLiveIntegration(unittest.TestCase):
                         "status": "fail",
                         "failures": 2,
                     }
-                ]
+                ],
             }
             (target_dir / "run_results.json").write_text(json.dumps(silver_run_results), encoding="utf-8")
 
-            silver_stats = collect_dbt_errors(
+            silver_stats = sync_dbt_errors(
                 target_dirs=[target_dir],
                 run_id="run_int_001",
                 layer="silver",
@@ -447,7 +451,7 @@ class TestPostgresLiveIntegration(unittest.TestCase):
             self.assertEqual(silver_stats["error_tests_count"], 1)
 
             with self.assertRaises(RuntimeError) as ctx:
-                evaluate_quality_gate(
+                enforce_quality_gate(
                     run_id="run_int_001",
                     layer="silver",
                     target_dirs=[target_dir],
