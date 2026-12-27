@@ -95,8 +95,6 @@ def infer_test_info(node):
         reason = f"Giá trị cột '{col_name}' nằm ngoài tập hợp lệ {kwargs.get('values') or []}"
     elif short_name == "relationships":
         reason = f"Vi phạm khóa ngoại '{col_name}' -> {kwargs.get('to') or ''}({kwargs.get('field') or ''})"
-    elif short_name == "positive_value":
-        reason = f"Giá trị cột '{col_name}' bị âm (< 0)"
     else:
         reason = f"Vi phạm kiểm định '{short_name}'" + (f" trên cột '{col_name}'" if col_name else "")
 
