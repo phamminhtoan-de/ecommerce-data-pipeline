@@ -143,10 +143,8 @@ ecommerce-data-pipeline/
 │   └── oltp_olist.drawio             # Upstream SQL Server schema diagram (OLTP)
 │
 ├── sql/
-│   ├── source/validate_source.sql    # Baseline row-count & date-range query for SQL Server
-│   └── bronze/
-│       ├── bronze_ddl.sql            # DDL for 7 Bronze tables, _etl_watermarks & _etl_run_history
-│       └── validate_bronze.sql       # Audit query for Bronze counts, null/duplicate PKs & date ranges
+│   ├── validate_table.sql            # Row counts and primary key checks for each selected table
+│   └── bronze/bronze_ddl.sql         # DDL for 7 Bronze tables, _etl_watermarks & _etl_run_history
 │
 ├── src/
 │   ├── config/                       # settings.py (.env loader, SQLAlchemy URI) & extract_rules.yaml
@@ -157,7 +155,8 @@ ecommerce-data-pipeline/
 │   ├── validator.py                  # Source baseline capture & Bronze row/column/timestamp reconciliation
 │   └── quality_monitor.py            # Normalizes dbt failures into monitoring.error_records (JSONB) + Quality Gate
 │
-├── tests/                            # 23 automated tests (Unit + Live PostgreSQL Integration)
+├── tests/                            # Unit and live PostgreSQL integration tests
+│   ├── test_validator.py             # Table selection, key checks and batch validation
 │   ├── test_dbt_artifacts.py
 │   ├── test_schema_contract.py       # Schema Contract & Evolution type mapping tests
 │   ├── test_extract_query.py         # Dynamic SQL builder tests (Watermark, Resume >=, Timezone)
@@ -354,7 +353,9 @@ docker compose down
 
 ### Option 2: Local CLI
 
-Manual execution / debugging on PowerShell:
+Run the pipeline locally in PowerShell. Each load initializes its schemas by default. Airflow passes `--skip-init-schema` because its upstream task already initialized them.
+
+Use the same `--run-id` for loading and validation to reconcile incremental row counts. Without it, `--validate-only` checks columns and primary keys for incremental tables and logs a warning that batch counts were skipped. Full loads still get row-count checks and date comparisons when a watermark column is configured.
 
 ```powershell
 # 1. Check connections & initialize Bronze schema + metadata tables
