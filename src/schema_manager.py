@@ -1,4 +1,7 @@
+import re
+
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import NoSuchTableError
 
 from src.config.settings import BRONZE_DDL_SQL_PATH, TGT_DB_SCHEMA
 from src.core import get_logger
@@ -6,6 +9,7 @@ from src.core import get_logger
 logger = get_logger(__name__)
 
 INCREMENTAL_STRATEGIES = ("watermark", "lookback_window", "date_range")
+_SCHEMA_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class SchemaValidationError(Exception):
@@ -13,11 +17,13 @@ class SchemaValidationError(Exception):
 
 
 def _raise_schema_error(message):
-    logger.error(message)
     raise SchemaValidationError(message)
 
 
 def init_bronze_schema(tgt_engine, ddl_path=BRONZE_DDL_SQL_PATH, target_schema=TGT_DB_SCHEMA):
+    if not _SCHEMA_NAME_RE.match(str(target_schema or "")):
+        raise ValueError(f"Tên schema không hợp lệ: {target_schema!r}")
+
     if not ddl_path.exists():
         raise FileNotFoundError(f"Không tìm thấy file DDL khởi tạo Bronze: {ddl_path}")
 
@@ -47,7 +53,7 @@ def parse_columns_config(rule):
     return "all", []
 
 
-def resolve_and_validate_columns(logical_name, actual_table_name, rule, source_columns):
+def resolve_extract_columns(logical_name, actual_table_name, rule, source_columns):
     source_col_map = {c["name"].lower(): c["name"] for c in source_columns}
 
     pks = rule.get("primary_keys", [])
@@ -166,12 +172,12 @@ def map_source_type_to_postgres(col_meta):
     return "TEXT"
 
 
-def sync_target_schema_evolution(tgt_engine, tgt_schema, target_table, chunk_columns, source_columns_meta=None):
+def add_missing_target_columns(tgt_engine, tgt_schema, target_table, chunk_columns, source_columns_meta=None):
     tgt_inspector = inspect(tgt_engine)
     try:
         existing_tgt_cols = {c["name"].lower() for c in tgt_inspector.get_columns(target_table, schema=tgt_schema)}
-    except Exception as e:
-        logger.debug(f"Bảng '{tgt_schema}.{target_table}' chưa có hoặc không đọc được cột: {e}")
+    except NoSuchTableError:
+        logger.debug(f"Bảng '{tgt_schema}.{target_table}' chưa tồn tại khi kiểm tra cột mới.")
         return []
 
     source_meta_lookup = {c["name"].lower(): c for c in (source_columns_meta or [])}
@@ -193,14 +199,16 @@ def sync_target_schema_evolution(tgt_engine, tgt_schema, target_table, chunk_col
         return []
 
     with tgt_engine.begin() as conn:
+        quote = conn.dialect.identifier_preparer.quote_identifier
+        quoted_table = f"{quote(tgt_schema)}.{quote(target_table)}"
         for col, pg_type in columns_to_add:
             logger.info(
                 f"Phát hiện cột mới '{col}' ({pg_type}) từ nguồn! "
-                f"Đang tự động cập nhật schema đích '{tgt_schema}.{target_table}'..."
+                f"Đang tự động cập nhật schema đích {quoted_table}..."
             )
             conn.execute(
-                text(f'ALTER TABLE "{tgt_schema}"."{target_table}" ADD COLUMN IF NOT EXISTS "{col}" {pg_type};')
+                text(f"ALTER TABLE {quoted_table} ADD COLUMN IF NOT EXISTS {quote(col)} {pg_type};")
             )
-            logger.info(f"Đã bổ sung thành công cột '{col}' ({pg_type}) vào '{tgt_schema}.{target_table}'.")
+            logger.info(f"Đã bổ sung thành công cột '{col}' ({pg_type}) vào {quoted_table}.")
 
     return [col for col, _ in columns_to_add]
