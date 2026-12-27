@@ -239,9 +239,9 @@ class TestAirflowOrchestration(unittest.TestCase):
              patch.object(main, "get_source_engine"), \
              patch.object(main, "get_target_engine"), \
              patch.object(main, "init_bronze_schema"), \
-             patch.object(main, "init_checkpoint_manager"), \
+             patch.object(main, "init_checkpoint_manager") as mock_init_ckpt, \
              patch.object(main, "get_active_checkpoints", return_value={}), \
-             patch.object(main, "get_watermark_states", return_value={}), \
+             patch.object(main, "get_watermark_states", return_value={}) as mock_watermarks, \
              patch.object(main, "measure_source_baseline", return_value=fake_baseline) as mock_baseline, \
              patch.object(main, "_process_single_table_worker", return_value=("orders", fake_stat)) as mock_worker, \
              patch.object(main, "validate_staging_against_baseline") as mock_validate, \
@@ -251,6 +251,8 @@ class TestAirflowOrchestration(unittest.TestCase):
             main.main()
 
         self.assertEqual(mock_baseline.call_args.kwargs["target_tables"], ["orders"])
+        mock_init_ckpt.assert_called_once()
+        self.assertEqual(mock_watermarks.call_args.kwargs["target_tables"], ["orders"])
         mock_worker.assert_called_once()
         mock_validate.assert_called_once()
         self.assertEqual(mock_mark_done.call_args.kwargs["pipeline_stats"], {"orders": fake_stat})
@@ -369,13 +371,13 @@ class TestAirflowOrchestration(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir, patch.object(main, "LOGS_DIR", Path(tmp_dir)):
             with patch.object(
-                sys, "argv", ["main.py", "--table", "orders", "--skip-validate", "--run-id", run_id]
+                sys, "argv", ["main.py", "--skip-init-schema", "--table", "orders", "--skip-validate", "--run-id", run_id]
             ), \
                  patch.object(main, "test_connections"), \
                  patch.object(main, "get_source_engine"), \
                  patch.object(main, "get_target_engine"), \
-                 patch.object(main, "init_bronze_schema"), \
-                 patch.object(main, "init_checkpoint_manager"), \
+                 patch.object(main, "init_bronze_schema") as mock_init_bronze, \
+                 patch.object(main, "init_checkpoint_manager") as mock_init_ckpt, \
                  patch.object(main, "get_active_checkpoints", return_value={}), \
                  patch.object(main, "get_watermark_states", return_value={}), \
                  patch.object(main, "measure_source_baseline", return_value=fake_baseline), \
@@ -387,6 +389,8 @@ class TestAirflowOrchestration(unittest.TestCase):
                 main.main()
 
             mock_validate_el.assert_not_called()
+            mock_init_bronze.assert_not_called()
+            mock_init_ckpt.assert_not_called()
             snapshot_file = Path(tmp_dir) / "run_state" / "manual__2026-11-19T16_00_00_00_00" / "orders.json"
             self.assertTrue(snapshot_file.exists())
 
