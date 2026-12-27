@@ -30,6 +30,11 @@ SINGULAR_RULE_REASONS = {
 }
 
 
+def _quote_table(conn, schema_name, table_name):
+    quote = conn.dialect.identifier_preparer.quote_identifier
+    return f"{quote(schema_name)}.{quote(table_name)}"
+
+
 def infer_layer(node, fallback_layer=None):
     if node.get("sources"):
         return "bronze"
@@ -119,31 +124,34 @@ def normalize_failure_row(row_dict, run_id, layer, node, severity="error"):
 
 
 def init_monitoring_schema(tgt_engine, monitoring_schema=MONITORING_SCHEMA):
-    ddl_sql = text(
-        f"""
-        CREATE SCHEMA IF NOT EXISTS "{monitoring_schema}";
-
-        CREATE TABLE IF NOT EXISTS "{monitoring_schema}"."{ERROR_RECORDS_TABLE}" (
-            error_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-            run_id VARCHAR(255) NOT NULL,
-            layer VARCHAR(20) NOT NULL CHECK (layer IN ('bronze', 'silver', 'gold')),
-            table_name VARCHAR(255) NOT NULL,
-            test_name VARCHAR(255) NOT NULL,
-            column_name VARCHAR(255),
-            error_reason TEXT NOT NULL,
-            severity VARCHAR(20) NOT NULL DEFAULT 'error',
-            row_data JSONB NOT NULL,
-            detected_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE INDEX IF NOT EXISTS idx_error_records_run_layer
-            ON "{monitoring_schema}"."{ERROR_RECORDS_TABLE}" (run_id, layer);
-
-        CREATE INDEX IF NOT EXISTS idx_error_records_layer_table
-            ON "{monitoring_schema}"."{ERROR_RECORDS_TABLE}" (layer, table_name);
-        """
-    )
     with tgt_engine.begin() as conn:
+        quote = conn.dialect.identifier_preparer.quote_identifier
+        schema_sql = quote(monitoring_schema)
+        table_sql = _quote_table(conn, monitoring_schema, ERROR_RECORDS_TABLE)
+        ddl_sql = text(
+            f"""
+            CREATE SCHEMA IF NOT EXISTS {schema_sql};
+
+            CREATE TABLE IF NOT EXISTS {table_sql} (
+                error_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                run_id VARCHAR(255) NOT NULL,
+                layer VARCHAR(20) NOT NULL CHECK (layer IN ('bronze', 'silver', 'gold')),
+                table_name VARCHAR(255) NOT NULL,
+                test_name VARCHAR(255) NOT NULL,
+                column_name VARCHAR(255),
+                error_reason TEXT NOT NULL,
+                severity VARCHAR(20) NOT NULL DEFAULT 'error',
+                row_data JSONB NOT NULL,
+                detected_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_error_records_run_layer
+                ON {table_sql} (run_id, layer);
+
+            CREATE INDEX IF NOT EXISTS idx_error_records_layer_table
+                ON {table_sql} (layer, table_name);
+            """
+        )
         conn.execute(ddl_sql)
     logger.debug(f"Đã sẵn sàng bảng giám sát lỗi '{monitoring_schema}.{ERROR_RECORDS_TABLE}'.")
 
@@ -186,7 +194,7 @@ def _read_test_artifacts(directory, layer=None):
     return nodes, results
 
 
-def collect_dbt_errors(
+def sync_dbt_errors(
     target_dirs,
     run_id,
     layer=None,
@@ -197,23 +205,20 @@ def collect_dbt_errors(
     tgt_engine = tgt_engine or get_target_engine()
     init_monitoring_schema(tgt_engine, monitoring_schema=monitoring_schema)
 
-    insert_sql = text(
-        f"""
-        INSERT INTO "{monitoring_schema}"."{ERROR_RECORDS_TABLE}"
-            (run_id, layer, table_name, test_name, column_name, error_reason, severity, row_data)
-        VALUES
-            (:run_id, :layer, :table_name, :test_name, :column_name, :error_reason, :severity, CAST(:row_data_json AS JSONB));
-        """
-    )
-
-    total_error_rows = 0
     error_tests_count = 0
     warn_tests_count = 0
+    all_rows = []
 
     with tgt_engine.begin() as conn:
-        delete_where = "WHERE run_id = :run_id AND layer = :layer;" if layer else "WHERE run_id = :run_id;"
-        delete_params = {"run_id": str(run_id), "layer": layer} if layer else {"run_id": str(run_id)}
-        conn.execute(text(f'DELETE FROM "{monitoring_schema}"."{ERROR_RECORDS_TABLE}" {delete_where}'), delete_params)
+        table_sql = _quote_table(conn, monitoring_schema, ERROR_RECORDS_TABLE)
+        insert_sql = text(
+            f"""
+            INSERT INTO {table_sql}
+                (run_id, layer, table_name, test_name, column_name, error_reason, severity, row_data)
+            VALUES
+                (:run_id, :layer, :table_name, :test_name, :column_name, :error_reason, :severity, CAST(:row_data_json AS JSONB));
+            """
+        )
 
         inspector = inspect(conn)
         for dir_item in target_dirs:
@@ -235,7 +240,8 @@ def collect_dbt_errors(
 
                 normalized_batch = []
                 if (res.get("failures") or 0) > 0 and rel_table and inspector.has_table(rel_table, schema=rel_schema):
-                    rows = conn.execute(text(f'SELECT * FROM "{rel_schema}"."{rel_table}";')).mappings().all()
+                    rel_sql = _quote_table(conn, rel_schema, rel_table)
+                    rows = conn.execute(text(f"SELECT * FROM {rel_sql};")).mappings().all()
                     normalized_batch = [
                         normalize_failure_row(dict(r), run_id=run_id, layer=resolved_layer, node=node, severity=severity)
                         for r in rows
@@ -247,10 +253,22 @@ def collect_dbt_errors(
                         normalize_failure_row(fallback_row, run_id=run_id, layer=resolved_layer, node=node, severity="error")
                     ]
 
-                if normalized_batch:
-                    conn.execute(insert_sql, normalized_batch)
-                    total_error_rows += len(normalized_batch)
+                all_rows.extend(normalized_batch)
 
+        if layer is None:
+            conn.execute(text(f"DELETE FROM {table_sql} WHERE run_id = :run_id;"), {"run_id": str(run_id)})
+        else:
+            layers_to_delete = {layer} | {r["layer"] for r in all_rows}
+            for target_layer in layers_to_delete:
+                conn.execute(
+                    text(f"DELETE FROM {table_sql} WHERE run_id = :run_id AND layer = :layer;"),
+                    {"run_id": str(run_id), "layer": target_layer},
+                )
+
+        if all_rows:
+            conn.execute(insert_sql, all_rows)
+
+    total_error_rows = len(all_rows)
     logger.info(
         f"Thu thập lỗi dbt hoàn tất (run_id='{run_id}', layer='{layer or 'all'}'): "
         f"{total_error_rows} dòng vi phạm ({error_tests_count} test fail/error, {warn_tests_count} test warn)."
@@ -264,7 +282,7 @@ def collect_dbt_errors(
     }
 
 
-def evaluate_quality_gate(
+def enforce_quality_gate(
     run_id,
     layer,
     target_dirs=None,
@@ -281,17 +299,17 @@ def evaluate_quality_gate(
     tgt_engine = tgt_engine or get_target_engine()
     init_monitoring_schema(tgt_engine, monitoring_schema=monitoring_schema)
 
-    summary_sql = text(
-        f"""
-        SELECT table_name, test_name, severity, error_reason, COUNT(*) AS cnt
-        FROM "{monitoring_schema}"."{ERROR_RECORDS_TABLE}"
-        WHERE run_id = :run_id AND layer = :layer
-        GROUP BY table_name, test_name, severity, error_reason
-        ORDER BY severity DESC, cnt DESC, table_name;
-        """
-    )
-
     with tgt_engine.connect() as conn:
+        table_sql = _quote_table(conn, monitoring_schema, ERROR_RECORDS_TABLE)
+        summary_sql = text(
+            f"""
+            SELECT table_name, test_name, severity, error_reason, COUNT(*) AS cnt
+            FROM {table_sql}
+            WHERE run_id = :run_id AND layer = :layer
+            GROUP BY table_name, test_name, severity, error_reason
+            ORDER BY severity DESC, cnt DESC, table_name;
+            """
+        )
         rows = conn.execute(summary_sql, {"run_id": str(run_id), "layer": layer}).mappings().all()
 
     error_rows = 0

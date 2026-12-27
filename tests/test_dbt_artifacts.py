@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
-from src.quality_monitor import _read_test_artifacts, evaluate_quality_gate
+from src.quality_monitor import _read_test_artifacts, enforce_quality_gate
 
 
 class TestDbtArtifacts(TestCase):
@@ -24,12 +24,12 @@ class TestDbtArtifacts(TestCase):
         self.report["results"][0]["status"] = "fail"
         self.write("run_results.json", self.report)
         with self.assertRaisesRegex(RuntimeError, r"gold.*manifest\.json"):
-            evaluate_quality_gate("run", "gold", [self.directory])
+            enforce_quality_gate("run", "gold", [self.directory])
 
     def test_gate_rejects_missing_results(self):
         self.write("manifest.json", self.manifest)
         with self.assertRaisesRegex(RuntimeError, r"gold.*run_results\.json"):
-            evaluate_quality_gate("run", "gold", [self.directory])
+            enforce_quality_gate("run", "gold", [self.directory])
 
     def test_rejects_mixed_invocations(self):
         self.manifest["metadata"]["invocation_id"] = "old"
