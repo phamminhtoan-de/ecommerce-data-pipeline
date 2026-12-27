@@ -8,7 +8,7 @@ from uuid import uuid4
 import psycopg2
 
 
-def dbt(*args):
+def run_dbt(*args):
     subprocess.run(["dbt", *args, "--profiles-dir", "."], cwd="dbt_transform", check=True)
 
 
@@ -19,13 +19,13 @@ def check_sellers(cur):
             insert into bronze.olist_sellers_dataset values
                 (%s,1,'x','AA','2025-01-01','run1'), (%s,2,'y','BB','2025-01-01','run1')
         """, (a, b))
-        dbt("run", "--select", "stg_sellers")
-        dbt("snapshot")
+        run_dbt("run", "--select", "stg_sellers")
+        run_dbt("snapshot")
         cur.execute("delete from bronze.olist_sellers_dataset where seller_id = %s", (a,))
-        dbt("run", "--select", "stg_sellers")
-        dbt("snapshot")
-        dbt("snapshot")
-        dbt("run", "--select", "dim_location", "dim_seller")
+        run_dbt("run", "--select", "stg_sellers")
+        run_dbt("snapshot")
+        run_dbt("snapshot")
+        run_dbt("run", "--select", "dim_location", "dim_seller")
         cur.execute("""
             select seller_id, is_current, city_name
             from gold.dim_seller join gold.dim_location using (location_key)
@@ -45,7 +45,7 @@ def check_order_batches(cur):
             insert into bronze.olist_orders_dataset(order_id,_extracted_at,_batch_id)
             values (%s,'2025-01-01','run1'), (%s,'2025-01-02','run2')
         """, (order_id, order_id))
-        dbt("test", "--select", "source:bronze.olist_orders_dataset")
+        run_dbt("test", "--select", "source:bronze.olist_orders_dataset")
         report = json.loads(Path("dbt_transform/target/run_results.json").read_text())
         checks = [r for r in report["results"] if "unique_combination" in r["unique_id"]]
         if len(checks) != 1 or checks[0]["status"] != "pass":
