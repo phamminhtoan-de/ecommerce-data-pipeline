@@ -2,13 +2,13 @@ from sqlalchemy import inspect, text
 
 from src.config.settings import EXTRACT_PIPELINE_RULES, TGT_DB_SCHEMA, VALIDATE_SQL_PATH
 from src.core import get_logger, get_source_engine, get_target_engine
-from src.ingestion.extractor import build_dynamic_query, resolve_table_name
-from src.schema_manager import resolve_and_validate_columns
+from src.ingestion.extractor import build_extract_query, resolve_table_name
+from src.schema_manager import resolve_extract_columns
 
 logger = get_logger(__name__)
 
 
-def _audit_table(conn, template, schema, table_name, primary_keys, date_column=None):
+def query_table_stats(conn, template, schema, table_name, primary_keys, date_column=None, warn_duplicates=True):
     quote = conn.dialect.identifier_preparer.quote_identifier
     table = f"{quote(schema)}.{quote(table_name)}"
     if primary_keys:
@@ -20,11 +20,16 @@ def _audit_table(conn, template, schema, table_name, primary_keys, date_column=N
         )
         counts = conn.execute(text(query)).mappings().one()
         total_rows = int(counts["total_rows"])
-        if counts["null_rows"] or counts["duplicate_groups"]:
-            logger.warning(
-                f"{table}: {counts['null_rows']:,} dòng có khóa NULL, "
-                f"{counts['duplicate_groups']:,} nhóm khóa trùng lặp."
-            )
+        null_rows = int(counts["null_rows"])
+        dup_groups = int(counts["duplicate_groups"])
+        if null_rows or (warn_duplicates and dup_groups):
+            if warn_duplicates:
+                logger.warning(
+                    f"{table}: {null_rows:,} dòng có khóa NULL, "
+                    f"{dup_groups:,} nhóm khóa trùng lặp."
+                )
+            else:
+                logger.warning(f"{table}: {null_rows:,} dòng có khóa NULL.")
     else:
         total_rows = conn.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one()
 
@@ -58,10 +63,8 @@ def measure_source_baseline(
     source_baseline = {}
 
     with engine.connect() as conn:
-        try:
+        if conn.dialect.name == "mssql":
             conn.execute(text("SET TRANSACTION ISOLATION LEVEL READ COMMITTED;"))
-        except Exception:
-            pass
 
         inspector = inspect(conn)
         existing_tables = set(inspector.get_table_names(schema=schema))
@@ -83,20 +86,25 @@ def measure_source_baseline(
                 raise ValueError(f"Không tìm thấy bảng '{logical_name}' trên SQL Server!")
 
             source_columns_meta = inspector.get_columns(actual_name, schema=schema)
-            resolved_cols, _ = resolve_and_validate_columns(
+            resolved_cols, _ = resolve_extract_columns(
                 logical_name=logical_name,
                 actual_table_name=actual_name,
                 rule=rule,
                 source_columns=source_columns_meta,
             )
             primary_keys = rule.get("primary_keys", [])
-            expected_row_count, date_range = _audit_table(
-                conn, template, schema, actual_name, primary_keys,
+            expected_row_count, date_range = query_table_stats(
+                conn,
+                template,
+                schema,
+                actual_name,
+                primary_keys,
                 rule.get("watermark_column") if strategy == "full" else None,
+                warn_duplicates=True,
             )
             expected_extract_rows = expected_row_count if strategy == "full" else None
             if strategy != "full" and measure_batch:
-                dyn_query = build_dynamic_query(
+                dyn_query, dyn_params = build_extract_query(
                     logical_name,
                     actual_name,
                     rule,
@@ -108,7 +116,10 @@ def measure_source_baseline(
                 )
                 if not dyn_query:
                     raise ValueError(f"Không thể tạo truy vấn trích xuất cho '{logical_name}'.")
-                expected_extract_rows = conn.execute(text(f"SELECT COUNT(*) FROM ({dyn_query}) AS _sub")).scalar_one()
+                expected_extract_rows = conn.execute(
+                    text(f"SELECT COUNT(*) FROM ({dyn_query}) AS _sub"),
+                    dyn_params,
+                ).scalar_one()
 
             source_baseline[logical_name] = {
                 "actual_table_name": actual_name,
@@ -131,7 +142,7 @@ def measure_source_baseline(
     return source_baseline
 
 
-def validate_staging_against_baseline(
+def validate_bronze_against_baseline(
     source_baseline,
     pipeline_stats=None,
     tgt_schema=TGT_DB_SCHEMA,
@@ -152,42 +163,42 @@ def validate_staging_against_baseline(
 
             tbl_name = base_info.get("target_table_name") or base_info["actual_table_name"]
             expected_source_rows = base_info["source_row_count"]
-            expected_extract_rows = base_info.get("expected_extract_rows", expected_source_rows)
+            expected_extract_rows = base_info.get("expected_extract_rows")
 
             stg_cols = {c["name"] for c in inspector.get_columns(tbl_name, schema=tgt_schema)}
             expected_cols = set(base_info.get("expected_columns", [])) | {"_extracted_at", "_batch_id"}
             missing_cols = sorted(expected_cols - stg_cols)
             if missing_cols:
-                err = f"Thiếu cột Bronze ở bảng '{tgt_schema}.{tbl_name}': {missing_cols}"
-                errors.append(err)
-                logger.error(err)
+                errors.append(f"Thiếu cột Bronze ở bảng '{tgt_schema}.{tbl_name}': {missing_cols}")
                 continue
 
             src_date = base_info.get("date_range") if strategy == "full" else None
             primary_keys = base_info.get("primary_keys", EXTRACT_PIPELINE_RULES.get(logical_name, {}).get("primary_keys"))
-            stg_rows, stg_date = _audit_table(
-                conn, template, tgt_schema, tbl_name, primary_keys, src_date["column"] if src_date else None,
+            stg_rows, stg_date = query_table_stats(
+                conn,
+                template,
+                tgt_schema,
+                tbl_name,
+                primary_keys,
+                src_date["column"] if src_date else None,
+                warn_duplicates=(strategy == "full"),
             )
             loaded_rows = (pipeline_stats or {}).get(logical_name, {}).get("loaded_rows")
             if pipeline_stats is not None and loaded_rows is None:
                 errors.append(f"Thiếu thống kê nạp dữ liệu cho bảng '{logical_name}'.")
                 continue
             if loaded_rows is not None and strategy == "full" and loaded_rows != stg_rows:
-                err = (
+                errors.append(
                     f"Thất thoát dữ liệu Bronze bảng '{logical_name}': đã nạp {loaded_rows:,} dòng "
                     f"nhưng Bronze chỉ lưu {stg_rows:,} dòng (lệch {abs(loaded_rows - stg_rows):,} dòng)!"
                 )
-                errors.append(err)
-                logger.error(err)
 
             if strategy == "full":
                 if stg_rows < expected_source_rows:
-                    err = (
+                    errors.append(
                         f"Thiếu dòng nguồn bảng '{logical_name}': nguồn ban đầu có {expected_source_rows:,} dòng "
                         f"nhưng Bronze chỉ nạp {stg_rows:,} dòng (hụt {expected_source_rows - stg_rows:,} dòng)!"
                     )
-                    errors.append(err)
-                    logger.error(err)
                 elif stg_rows > expected_source_rows:
                     logger.info(
                         f"Nguồn tăng trưởng bảng '{logical_name}': phát sinh thêm {stg_rows - expected_source_rows:,} dòng mới "
@@ -195,19 +206,18 @@ def validate_staging_against_baseline(
                     )
                 else:
                     logger.info(f"Khớp số dòng bảng '{logical_name}': 100% ({stg_rows:,} dòng).")
-            elif loaded_rows is None:
+            elif loaded_rows is None or expected_extract_rows is None:
+                reason = "thiếu --run-id" if loaded_rows is None else "thiếu expected_extract_rows từ baseline"
                 logger.warning(
-                    f"Bỏ qua đối chiếu số dòng incremental của '{logical_name}' vì thiếu --run-id. "
+                    f"Bỏ qua đối chiếu số dòng incremental của '{logical_name}' vì {reason}. "
                     "Vẫn kiểm tra cột và khóa chính."
                 )
             else:
                 if loaded_rows < expected_extract_rows:
-                    err = (
+                    errors.append(
                         f"Thiếu dòng incremental bảng '{logical_name}': kỳ vọng {expected_extract_rows:,} dòng "
                         f"nhưng chỉ nạp được {loaded_rows:,} dòng (hụt {expected_extract_rows - loaded_rows:,} dòng)!"
                     )
-                    errors.append(err)
-                    logger.error(err)
                 elif loaded_rows > expected_extract_rows:
                     logger.info(
                         f"Incremental tăng trưởng bảng '{logical_name}': phát sinh thêm {loaded_rows - expected_extract_rows:,} dòng mới "
@@ -217,16 +227,23 @@ def validate_staging_against_baseline(
                     logger.info(f"Khớp số dòng bảng '{logical_name}': 100% ({loaded_rows:,} dòng).")
 
             if src_date:
-                if src_date["min"] != stg_date["min"] or src_date["max"] != stg_date["max"]:
-                    err = (
+                min_mismatch = src_date["min"] != stg_date["min"]
+                if stg_rows > expected_source_rows:
+                    max_mismatch = (
+                        src_date["max"] is not None
+                        and (stg_date["max"] is None or stg_date["max"] < src_date["max"])
+                    )
+                else:
+                    max_mismatch = src_date["max"] != stg_date["max"]
+
+                if min_mismatch or max_mismatch:
+                    errors.append(
                         f"Lệch mốc thời gian bảng '{logical_name}' ({src_date['column']}): "
                         f"Bronze ({stg_date['min']} -> {stg_date['max']}) khác Source ({src_date['min']} -> {src_date['max']})!"
                     )
-                    errors.append(err)
-                    logger.error(err)
                 else:
                     logger.info(
-                        f"Khớp 100% mốc thời gian bảng '{logical_name:<14}': "
+                        f"Khớp mốc thời gian bảng '{logical_name:<14}': "
                         f"{stg_date['min']} -> {stg_date['max']}"
                     )
 
@@ -240,7 +257,6 @@ def validate_staging_against_baseline(
             f"\nDừng pipeline: phát hiện {len(errors)} sai lệch giữa Source và Bronze:\n"
             + "\n".join(f"  - {e}" for e in errors)
         )
-        logger.error(summary_err)
         raise ValueError(summary_err)
 
     logger.info("=== Hoàn tất các bước đối chiếu Bronze với baseline. ===")
